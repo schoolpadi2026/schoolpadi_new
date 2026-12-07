@@ -1,0 +1,10 @@
+import { Router } from 'express';
+import { healthRouter } from './health.routes.js';
+import { authRouter } from './auth.routes.js';
+import { portalRouter } from './portal.routes.js';
+import { registrationRouter } from './registration.routes.js';
+export const apiRouter = Router();
+apiRouter.use('/health', healthRouter);
+apiRouter.use('/auth', authRouter);
+apiRouter.use('/portal', portalRouter);
+apiRouter.use('/registration', registrationRouter);

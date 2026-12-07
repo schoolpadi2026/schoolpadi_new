@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+coverage/
+# Next.js
+.next/
+out/
+/test
+.next/
+dist/
+build/

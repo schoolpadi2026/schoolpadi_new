@@ -1,0 +1,38 @@
+{
+  "name": "schoolpadi-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Independent SchoolPadi backend API",
+  "main": "dist/server.js",
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "db:check": "npm run build && node dist/scripts/database-check.js",
+    "db:migrate": "npm run build && node dist/scripts/migrate.js",
+    "verify:registration:db": "npm run build && node dist/scripts/phase9-registration-verification.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "npm run build && node --test dist/tests/*.test.mjs"
+  },
+  "dependencies": {
+    "argon2": "^0.45.2",
+    "dotenv": "^16.5.0",
+    "express": "^5.1.0",
+    "pg": "^8.16.3",
+    "pg-hstore": "^2.3.4",
+    "sequelize": "^6.37.7",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.15.30",
+    "eslint": "^9.28.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.34.1"
+  }
+}
