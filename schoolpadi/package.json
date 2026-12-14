@@ -5,7 +5,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test": "node --test tests/auth-api.test.mjs tests/admin-portal-api.test.mjs tests/student-portal-api.test.mjs tests/registration-api.test.mjs",
+    "test": "node --test tests/auth-api.test.mjs tests/admin-portal-api.test.mjs tests/student-portal-api.test.mjs tests/registration-api.test.mjs tests/activation-security.test.mjs",
     "lint": "eslint ."
   },
   "prisma": {

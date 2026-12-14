@@ -10,6 +10,7 @@ import { AcademicSetup } from '@/components/admin/academic-setup'
 import { StudentManagementDialog } from '@/components/admin/student-management'
 import { ClassSubjectDialog, SubjectManagementDialog } from '@/components/admin/class-subject-setup'
 import { TeacherAssignmentsDialog, TeacherDetailsDialog, TeacherProfileDialog } from '@/components/admin/teacher-management'
+import { TeacherWorkspace } from '@/components/admin/teacher-workspace'
 import {
   GraduationCap, LayoutDashboard, Users, UserCog, School, ClipboardList,
   Wallet, CalendarCheck, CalendarRange, Settings, LogOut, Menu, X, Bell,
@@ -70,7 +71,7 @@ function Card({ children, className = '' }: { children: React.ReactNode; classNa
   return <div className={`bg-white rounded-2xl border border-slate-200 p-5 shadow-sm ${className}`}>{children}</div>
 }
 
-export default function AdminPortalPage() {
+function SchoolAdminPortalPage() {
   const { user, signOut } = usePortalAuth()
   const [open, setOpen] = useState(false)
   const [view, setView] = useState('Dashboard')
@@ -883,6 +884,7 @@ export default function AdminPortalPage() {
                         <th className="pb-2 font-medium">Name</th>
                         <th className="pb-2 font-medium">Class</th>
                         <th className="pb-2 font-medium">Admission No.</th>
+                        <th className="pb-2 font-medium">Portal account</th>
                         <th className="pb-2 font-medium">Gender</th>
                         <th className="pb-2 font-medium">Fee status</th>
                         <th className="pb-2 font-medium text-right">Action</th>
@@ -891,10 +893,12 @@ export default function AdminPortalPage() {
                     <tbody>
                       {viewData.students.map((s) => {
                         const status = s.fee_status === 'paid' ? 'Paid' : s.fee_status === 'part_paid' ? 'Part' : s.fee_status === 'not_invoiced' ? 'Not invoiced' : 'Owing'
+                        const activationLabel=({not_linked:'Not linked',pending:'Pending activation',expired:'Invitation expired',activated:'Account activated',unavailable:'Unavailable'} as const)[s.activation.activation_status]
                         return <tr key={s.id} className="border-b border-slate-50 last:border-0">
                           <td className="py-3 font-medium text-slate-800">{s.first_name} {s.last_name}</td>
                           <td className="py-3 text-slate-600">{s.class ?? 'â€”'}</td>
                           <td className="py-3 text-slate-600">{s.admission_number}</td>
+                          <td className="py-3"><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${s.activation.activation_status==='activated'?'bg-green-50 text-green-700':s.activation.activation_status==='unavailable'?'bg-slate-100 text-slate-600':'bg-amber-50 text-amber-700'}`}>{activationLabel}</span></td>
                           <td className="py-3 text-slate-600">{s.gender}</td>
                           <td className="py-3">
                             <span className={`px-2 py-0.5 rounded text-xs font-semibold ${STATUS_TINT[status] ?? 'bg-slate-100 text-slate-600'}`}>{status}</span>
@@ -904,7 +908,7 @@ export default function AdminPortalPage() {
                           </td>
                         </tr>
                       })}
-                      {viewData.students.length === 0 && <tr><td colSpan={6}>{showEmpty('No students found.')}</td></tr>}
+                      {viewData.students.length === 0 && <tr><td colSpan={7}>{showEmpty('No students found.')}</td></tr>}
                     </tbody>
                   </table>
                 </div>
@@ -933,6 +937,7 @@ export default function AdminPortalPage() {
                       <div className="min-w-0">
                         <p className="font-semibold text-slate-900 truncate">{t.name}</p>
                         <p className="text-xs text-muted-foreground">{t.email ?? 'No email provided'}</p>
+                        <p className="text-xs font-semibold text-amber-700">{{not_linked:'Not linked',pending:'Pending activation',expired:'Invitation expired',activated:'Account activated',unavailable:'Unavailable'}[t.activation.activation_status]}</p>
                       </div>
                       <span className={`ml-auto rounded-full px-2.5 py-1 text-xs font-semibold ${t.status === 'active' ? 'bg-green-50 text-green-700' : 'bg-slate-100 text-slate-600'}`}>{t.status}</span>
                     </div>
@@ -1165,7 +1170,7 @@ export default function AdminPortalPage() {
                           <td className="py-3 font-medium text-slate-800">{f.payer}</td>
                           <td className="py-3 text-slate-600">{f.class ?? 'â€”'}</td>
                           <td className="py-3 font-semibold text-slate-900">{moneyValue(f.amount, f.currency)}</td>
-                          <td className="py-3 text-slate-600">{f.method ?? 'â€”'}</td>
+                          <td className="py-3 text-slate-600">{f.method ?? '—'}{f.provider_reference && <span className="ml-1 block text-xs text-slate-400">{f.provider_reference}</span>}</td>
                           <td className="py-3 text-slate-600">{new Date(f.date).toLocaleDateString()}</td>
                           <td className="py-3">
                             <span className={`px-2 py-0.5 rounded text-xs font-semibold ${f.status === 'confirmed' ? 'bg-green-50 text-green-700' : 'bg-amber-50 text-amber-700'}`}>{f.status}</span>
@@ -1352,9 +1357,15 @@ export default function AdminPortalPage() {
       <ClassSubjectDialog open={Boolean(assignmentClass)} schoolId={schoolId} schoolClass={assignmentClass} onClose={() => setAssignmentClass(null)} onChanged={refreshCurrentView} />
       {teacherDialog?.mode === 'create' && <TeacherProfileDialog key="new-teacher" open schoolId={schoolId} teacher={null} onClose={() => setTeacherDialog(null)} onSaved={refreshCurrentView} />}
       {teacherDialog?.mode === 'edit' && teacherDialog.teacher && <TeacherProfileDialog key={`edit-${teacherDialog.teacher.id}`} open schoolId={schoolId} teacher={teacherDialog.teacher} onClose={() => setTeacherDialog(null)} onSaved={refreshCurrentView} />}
-      {teacherDialog?.mode === 'view' && teacherDialog.teacher && <TeacherDetailsDialog key={`view-${teacherDialog.teacher.id}`} open staffId={teacherDialog.teacher.id} onClose={() => setTeacherDialog(null)} onEdit={(teacher) => setTeacherDialog({ mode: 'edit', teacher })} onAssignments={(teacher) => setTeacherDialog({ mode: 'assignments', teacher })} />}
+      {teacherDialog?.mode === 'view' && teacherDialog.teacher && <TeacherDetailsDialog key={`view-${teacherDialog.teacher.id}`} open schoolId={schoolId} staffId={teacherDialog.teacher.id} onClose={() => setTeacherDialog(null)} onEdit={(teacher) => setTeacherDialog({ mode: 'edit', teacher })} onAssignments={(teacher) => setTeacherDialog({ mode: 'assignments', teacher })} />}
       {teacherDialog?.mode === 'assignments' && teacherDialog.teacher && <TeacherAssignmentsDialog key={`assignments-${teacherDialog.teacher.id}`} open schoolId={schoolId} teacher={teacherDialog.teacher} onClose={() => setTeacherDialog(null)} onChanged={refreshCurrentView} />}
     </div>
     </PortalGuard>
   )
+}
+
+export default function AdminPortalPage() {
+  const { user } = usePortalAuth()
+  if (user?.roles.includes('teacher') && !user.roles.includes('school_admin')) return <TeacherWorkspace />
+  return <SchoolAdminPortalPage />
 }

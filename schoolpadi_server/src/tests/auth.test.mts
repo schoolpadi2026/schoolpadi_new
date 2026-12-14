@@ -106,6 +106,22 @@ test('admin login by email creates scoped session and access token', async () =>
   assert.ok(result.refreshToken.length >= 40);
 });
 
+test('teacher signs in through Admin Portal by email with teacher-only role and no school-code login', async () => {
+  const teacher = candidate({ email: 'teacher@school.test', password_hash: hash, roles: ['teacher'], staff_id: '77777777-7777-4777-8777-777777777777', staff_status: 'active', staff_name: 'Test Teacher', school_code_login: false });
+  const repository = new MemoryRepository();
+  repository.candidates.set('admin:teacher@school.test', [teacher]);
+  const service = new AuthService(repository, config);
+  const result = await service.login('admin', 'teacher@school.test', 'correct horse battery');
+  assert.ok(result);
+  assert.deepEqual(result.principal.roles, ['teacher']);
+  assert.equal(result.principal.staffId, teacher.staff_id);
+  assert.equal(result.principal.staffName, 'Test Teacher');
+  repository.candidates.set('admin:teacher@school.test', [candidate({ ...teacher, school_code_login: true })]);
+  assert.ok(await service.login('admin', 'teacher@school.test', 'correct horse battery'));
+  repository.candidates.set('admin:sch-01', [candidate({ ...teacher, school_code_login: true })]);
+  assert.equal(await service.login('admin', 'SCH-01', 'correct horse battery'), null);
+});
+
 test('first-login administrator sessions are flagged, reject expired temporary passwords, and are gated from the Admin Portal', async () => {
   const repository = new MemoryRepository();
   repository.candidates.set('admin:admin@school.test', [candidate({ password_hash: hash, must_change_password: true, temporary_password_expires_at: new Date(Date.now() + 60_000) })]);
@@ -147,6 +163,27 @@ test('student admission login succeeds and cross-school admission collisions fai
     candidate({ user_id: '55555555-5555-4555-8555-555555555555', membership_id: '66666666-6666-4666-8666-666666666666', school_id: '77777777-7777-4777-8777-777777777777', password_hash: hash, roles: ['student'], student_id: '88888888-8888-4888-8888-888888888888', student_status: 'active' }),
   ]);
   assert.equal(await service.login('student', 'BFA/2024/0421', 'correct horse battery'), null);
+});
+
+test('student login accepts admission numbers allowed by student creation and keeps the 64-character bound', async () => {
+  const { studentLoginSchema } = await import('../routes/auth.routes.js');
+  const { createStudentSchema } = await import('../portals/schemas.js');
+  const admission = 'HTT Academy/2025/0001';
+  const createInput = {
+    admissionNumber: admission, firstName: 'Test', lastName: 'Student', gender: null, dateOfBirth: '2015-04-03',
+    guardian: { fullName: 'Parent', relationship: 'Parent', email: 'parent@example.test', phone: null },
+    enrollment: { classId: '11111111-1111-4111-8111-111111111111', academicYearId: '22222222-2222-4222-8222-222222222222', enrolledOn: '2026-08-15' },
+  };
+  assert.equal(createStudentSchema.safeParse(createInput).success, true);
+  assert.equal(studentLoginSchema.safeParse({ identifier: admission, password: 'student-password' }).success, true);
+  assert.equal(studentLoginSchema.safeParse({ identifier: ` ${admission} `, password: 'student-password' }).data?.identifier, admission);
+  const maximumLengthAdmission = 'A'.repeat(64);
+  assert.equal(createStudentSchema.safeParse({ ...createInput, admissionNumber: maximumLengthAdmission }).success, true);
+  assert.equal(studentLoginSchema.safeParse({ identifier: maximumLengthAdmission, password: 'student-password' }).success, true);
+  assert.equal(createStudentSchema.safeParse({ ...createInput, admissionNumber: `${maximumLengthAdmission}A` }).success, false);
+  assert.equal(studentLoginSchema.safeParse({ identifier: `${maximumLengthAdmission}A`, password: 'student-password' }).success, false);
+  assert.equal(createStudentSchema.safeParse({ ...createInput, admissionNumber: `${admission}\nX` }).success, false);
+  assert.equal(studentLoginSchema.safeParse({ identifier: `${admission}\nX`, password: 'student-password' }).success, false);
 });
 
 test('incorrect and unknown credentials have the same generic outcome', async () => {
@@ -264,6 +301,24 @@ test('auth endpoint rejects unapproved origins and malformed credentials without
     });
     assert.equal(invalid.status, 400);
     assert.equal((await invalid.text()).includes('do-not-echo-this'), false);
+
+    const adminLoginBody = JSON.stringify({ identifier: 'admin@school.test', password: 'not-used-without-origin' });
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      const limitedLater = await fetch(`${server.url}/api/v1/auth/admin/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: adminLoginBody });
+      assert.equal(limitedLater.status, 403);
+    }
+    const adminLoginLimited = await fetch(`${server.url}/api/v1/auth/admin/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: adminLoginBody });
+    assert.equal(adminLoginLimited.status, 429);
+
+    const activationBody = JSON.stringify({ token: 'A'.repeat(43), newPassword: 'ChosenActivationPassword123' });
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const blocked = await fetch(`${server.url}/api/v1/auth/student/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: activationBody });
+      assert.equal(blocked.status, 403);
+    }
+    const activationLimited = await fetch(`${server.url}/api/v1/auth/student/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: activationBody });
+    assert.equal(activationLimited.status, 429);
+    const separateStaffPolicy = await fetch(`${server.url}/api/v1/auth/staff/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: activationBody });
+    assert.equal(separateStaffPolicy.status, 403);
   } finally { await server.close(); }
 });
 
@@ -273,12 +328,14 @@ test('all models register and protected credential fields are omitted from seria
   const database = new Sequelize('postgres://unused:unused@127.0.0.1:5432/schoolpadi_server_test', { logging: false });
   try {
     const models = initializeModels(database);
-  assert.equal(Object.keys(models).length, 35);
+  assert.equal(Object.keys(models).length, 37);
     const userJson = models.User!.build({ password_hash: 'argon-hash' }).toJSON();
     const optionJson = models.QuestionOption!.build({ is_correct: true }).toJSON();
     const refreshJson = models.AuthRefreshToken!.build({ token_hash: 'hashed-token' }).toJSON();
+    const activationTokenJson = models.StudentActivationToken!.build({ token_hash: 'hashed-activation-token' }).toJSON();
     assert.equal('password_hash' in userJson, false);
     assert.equal('is_correct' in optionJson, false);
     assert.equal('token_hash' in refreshJson, false);
+    assert.equal('token_hash' in activationTokenJson, false);
   } finally { await database.close(); }
 });

@@ -23,7 +23,9 @@ const roleFor: Record<PortalType, string> = { admin: 'school_admin', student: 's
 
 function eligible(candidate: AuthCandidate, portal: PortalType): boolean {
   return candidate.user_status === 'active' && candidate.membership_status === 'active' && candidate.school_status === 'active'
-    && candidate.roles.includes(roleFor[portal])
+    && (portal === 'admin'
+      ? candidate.roles.includes('school_admin') || (candidate.roles.includes('teacher') && !!candidate.staff_id && candidate.staff_status === 'active')
+      : candidate.roles.includes(roleFor[portal]))
     && (!candidate.must_change_password || (!!candidate.temporary_password_expires_at && new Date(candidate.temporary_password_expires_at) > new Date()))
     && (portal !== 'student' || (candidate.student_status === 'active' && !!candidate.student_id));
 }
@@ -34,6 +36,8 @@ function toPrincipal(candidate: AuthCandidate, portal: PortalType): AuthPrincipa
     schoolId: candidate.school_id, schoolCode: candidate.school_code, schoolName: candidate.school_name,
     portal, roles: candidate.roles, studentId: portal === 'student' ? candidate.student_id : null,
     studentName: portal === 'student' ? candidate.student_name : null,
+    staffId: portal === 'admin' && candidate.roles.includes('teacher') ? candidate.staff_id ?? null : null,
+    staffName: portal === 'admin' && candidate.roles.includes('teacher') ? candidate.staff_name ?? null : null,
     mustChangePassword: candidate.must_change_password,
   };
 }
@@ -55,7 +59,7 @@ export class AuthService {
     const matches: AuthCandidate[] = [];
     for (const candidate of candidates) {
       const correct = await this.verify(password, candidate.password_hash);
-      if (correct && eligible(candidate, portal) && (!schoolCodeLogin || candidate.school_code_login)) matches.push(candidate);
+      if (correct && eligible(candidate, portal) && (!schoolCodeLogin || (candidate.school_code_login && candidate.roles.includes('school_admin')))) matches.push(candidate);
     }
     if (!candidates.length) {
       this.dummyHash ??= this.hash(`unknown-identifier-${randomUUID()}`);

@@ -7,6 +7,7 @@ export interface PortalUser {
   roles: string[]
   school: { id: string; code: string; name?: string }
   student: { id: string; name: string | null } | null
+  staff?: { id: string; name: string | null } | null
   mustChangePassword?: boolean
 }
 
@@ -133,16 +134,21 @@ async function request<T>(path: string, init: RequestInit = {}, token: string | 
 }
 
 export function hasPortalAccess(user: PortalUser | null, portal: PortalKind): boolean {
-  const requiredRole = portal === 'admin' ? 'school_admin' : 'student'
-  return !!user && user.portal === portal && user.roles?.includes(requiredRole) === true
-    && (portal !== 'student' || !!user.student?.id)
+  const hasRole = portal === 'admin'
+    ? user?.roles?.includes('school_admin') === true || (user?.roles?.includes('teacher') === true && !!user.staff?.id)
+    : user?.roles?.includes('student') === true
+  return !!user && user.portal === portal && hasRole && (portal !== 'student' || !!user.student?.id)
 }
 
 export function validateUser(user: PortalUser, portal: PortalKind): PortalUser {
-  if (user.portal !== portal || !user.roles?.includes(portal === 'admin' ? 'school_admin' : 'student')) {
+  const allowed = portal === 'admin'
+    ? user.roles?.includes('school_admin') || (user.roles?.includes('teacher') && !!user.staff?.id)
+    : user.roles?.includes('student')
+  if (user.portal !== portal || !allowed) {
     throw new SchoolPadiApiError('This account is not authorized for that portal.', 403, 'PORTAL_ACCESS_DENIED')
   }
   if (portal === 'student' && !user.student?.id) throw new SchoolPadiApiError('This account does not have an active student profile.', 403, 'STUDENT_PROFILE_REQUIRED')
+  if (portal === 'admin' && user.roles?.includes('teacher') && !user.roles.includes('school_admin') && !user.staff?.id) throw new SchoolPadiApiError('This account does not have an active teacher profile.', 403, 'STAFF_PROFILE_REQUIRED')
   return user
 }
 
@@ -173,6 +179,17 @@ export function changeAdminPassword(currentPassword: string, newPassword: string
     method: 'POST',
     body: JSON.stringify({ currentPassword, newPassword }),
   }, { retryOnUnauthorized: false })
+}
+
+export function activateStudentAccount(token: string, newPassword: string): Promise<{ activated: boolean }> {
+  return apiRequest('/auth/student/activate', {
+    method: 'POST',
+    body: JSON.stringify({ token, newPassword }),
+  }, { authenticated: false, retryOnUnauthorized: false })
+}
+
+export function activateStaffAccount(token: string, newPassword: string): Promise<{ activated: boolean }> {
+  return apiRequest('/auth/staff/activate', { method: 'POST', body: JSON.stringify({ token, newPassword }) }, { authenticated: false, retryOnUnauthorized: false })
 }
 
 async function rotateRefreshToken(): Promise<AuthResult> {

@@ -368,6 +368,32 @@ test('staff migration protects school email uniqueness and duplicate teacher ass
   assert.match(migration,/GROUP BY school_id, staff_id, class_id, class_subject_id, academic_year_id HAVING count\(\*\) > 1/);
 });
 
+test('teacher assignment authorization distinguishes an exact subject context from any class attendance assignment', async () => {
+  const database = new FakeDatabase();
+  const repository = new PortalRepository(database);
+  await repository.teacherCanTeach('school-id', 'staff-id', 'class-a', 'year-a');
+  await repository.teacherCanTeach('school-id', 'staff-id', 'class-a', 'year-a', 'subject-math');
+  await repository.teacherCanTeach('school-id', 'staff-id', 'class-a', 'year-a', null);
+  await repository.teacherCanManageAttendance('school-id', 'staff-id', 'class-a', 'year-a');
+  await repository.teacherAttendanceSessionContext('school-id', 'staff-id', 'session-id');
+  const checks = database.calls.filter(({ sql }) => sql.includes('NOT $classSubjectProvided::boolean'));
+  assert.equal(checks.length, 3);
+  assert.equal(checks[0]?.options.bind.classSubjectProvided, false);
+  assert.equal(checks[1]?.options.bind.classSubjectProvided, true);
+  assert.equal(checks[1]?.options.bind.classSubject, 'subject-math');
+  assert.equal(checks[2]?.options.bind.classSubjectProvided, true);
+  assert.equal(checks[2]?.options.bind.classSubject, null);
+  assert.ok(checks.every(({ sql, options }) => sql.includes('ct.school_id=$school AND ct.staff_id=$staff AND ct.class_id=$class AND ct.academic_year_id=$year') && options.bind.school === 'school-id'));
+  const attendanceGrant = database.calls.find(({ sql }) => sql.includes('academic_year_id=$year AND ct.class_subject_id IS NULL'))!;
+  assert.match(attendanceGrant.sql, /ct\.school_id=\$school AND ct\.staff_id=\$staff AND ct\.class_id=\$class AND ct\.academic_year_id=\$year AND ct\.class_subject_id IS NULL/);
+  assert.deepEqual(attendanceGrant.options.bind, { school: 'school-id', staff: 'staff-id', class: 'class-a', year: 'year-a' });
+  const attendanceAccess = database.calls.find(({ sql }) => sql.includes('FROM attendance_sessions ats'))!;
+  assert.match(attendanceAccess.sql, /EXISTS\(SELECT 1 FROM class_teachers ct/);
+  assert.match(attendanceAccess.sql, /ct\.class_subject_id IS NULL/);
+  assert.match(attendanceAccess.sql, /ct\.class_id=ats\.class_id AND ct\.academic_year_id=ats\.academic_year_id/);
+  assert.match(attendanceAccess.sql, /ct\.school_id=ats\.school_id AND ct\.staff_id=\$staff/);
+});
+
 test('academic-period migration adds case-insensitive tenant uniqueness and preflights duplicates', async () => {
   const migration = await readFile(resolve(process.cwd(),'migrations','004_academic_setup_name_constraints.sql'),'utf8');
   assert.match(migration,/GROUP BY school_id, lower\(btrim\(name\)\) HAVING count\(\*\) > 1/);
@@ -494,7 +520,7 @@ test('student fees query returns allocated confirmed payments and only own tenan
   assert.match(lines, /il\.description,il\.amount/);
   const payments = scopedCalls.find(({sql})=>sql.includes('string_agg'))!.sql;
   assert.match(payments,/p\.school_id=\$school AND p\.student_id=\$student/);
-  assert.doesNotMatch(payments,/provider_reference/);
+  assert.match(payments,/provider_reference/);
 });
 
 test('admin fee summaries use active-year invoices and confirmed same-student allocations', async () => {

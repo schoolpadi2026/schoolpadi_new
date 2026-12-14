@@ -140,7 +140,7 @@ test('student admission, profile reads and updates use the existing tenant-scope
     calls.push({ url: String(input), init })
     if (String(input).endsWith('/classes')) return jsonResponse([{ id: 'class-1', name: 'JSS 1A', active: true, students: 0, teachers: [] }])
     if (String(input).endsWith('/academic-years')) return jsonResponse([{ id: 'year-1', name: '2026/2027', starts_on: '2026-08-01', ends_on: '2027-07-31', status: 'active' }])
-    if (init.method === 'POST') return jsonResponse({ id: 'student-1', admission_number: 'ADM-1' }, 201)
+    if (init.method === 'POST') return jsonResponse({ id: 'student-1', admission_number: 'ADM-1', activation_email_status: 'queued' }, 201)
     if (init.method === 'PUT') return jsonResponse({ id: 'student-1', admission_number: 'ADM-1' })
     if (String(input).endsWith('/students/student-1')) return jsonResponse({ id: 'student-1', admission_number: 'ADM-1', guardians: [], enrollments: [] })
     if (String(input).endsWith('/students')) return jsonResponse([{ id: 'student-1' }])
@@ -148,20 +148,19 @@ test('student admission, profile reads and updates use the existing tenant-scope
   }
   const value = {
     admissionNumber: 'ADM-1', firstName: 'Ada', lastName: 'Student', gender: null,
-    dateOfBirth: '2015-04-03', initialPassword: 'initial-password-123',
+    dateOfBirth: '2015-04-03',
     guardian: { fullName: 'Parent Student', relationship: 'Parent', email: 'parent@example.test', phone: null },
     enrollment: { classId: 'class-1', academicYearId: 'year-1', enrolledOn: '2026-08-15' },
   }
   const options = await admin.loadStudentAdmissionOptions()
   const created = await admin.createAdminStudent('school-1', value)
   const profile = await admin.getAdminStudent('student-1')
-  const updatedValue = { ...value }
-  delete updatedValue.initialPassword
-  await admin.updateAdminStudent('school-1', 'student-1', updatedValue)
+  await admin.updateAdminStudent('school-1', 'student-1', value)
   await admin.loadAdminViewData('Students', 'school-1')
   assert.equal(options.classes[0].id, 'class-1')
   assert.equal(options.academicYears[0].id, 'year-1')
   assert.equal(created.id, 'student-1')
+  assert.equal(created.activation_email_status, 'queued')
   assert.equal(profile.id, 'student-1')
   assert.deepEqual(calls.map(({ url }) => url.replace('https://api.schoolpadi.test/api/v1', '')), [
     '/portal/admin/classes', '/portal/admin/academic-years', '/portal/admin/students',
@@ -171,6 +170,37 @@ test('student admission, profile reads and updates use the existing tenant-scope
   assert.equal(JSON.parse(calls[4].init.body).initialPassword, undefined)
   assert.ok(calls.every(({ url }) => !url.includes('school-1')))
   assert.ok(calls.every(({ init }) => new Headers(init.headers).get('authorization') === 'Bearer admin-token'))
+})
+
+test('student and teacher resend helpers call their activation endpoints and invalidate cached Admin data', async () => {
+  auth.setAccessToken('admin-token')
+  const calls = []
+  globalThis.fetch = async (input, init = {}) => {
+    calls.push({ url: String(input), init })
+    return jsonResponse({ activationStatus: 'pending', emailStatus: 'queued', expiresAt: '2026-12-11T12:00:00.000Z', emailAcceptedAt: null })
+  }
+  await admin.loadAdminViewData('Students', 'activation-school')
+  await admin.resendStudentActivation('activation-school', 'student-1')
+  await admin.resendTeacherActivation('activation-school', 'staff-1')
+  assert.equal(calls[1].init.method, 'POST')
+  assert.deepEqual(JSON.parse(calls[1].init.body), {})
+  assert.ok(calls[1].url.endsWith('/portal/admin/students/student-1/activation/resend'))
+  assert.ok(calls[2].url.endsWith('/portal/admin/teachers/staff-1/activation/resend'))
+  assert.ok(calls.every(({ init }) => new Headers(init.headers).get('authorization') === 'Bearer admin-token'))
+  await admin.loadAdminViewData('Students', 'activation-school')
+  assert.equal(calls.length, 4)
+})
+
+test('teacher roster requests carry the selected class-subject assignment including class-wide assignments', async () => {
+  const calls = []
+  globalThis.fetch = async (input) => { calls.push(String(input)); return jsonResponse([]) }
+  await admin.loadTeacherStudents('class-a', 'year-a', 'subject-math')
+  await admin.loadTeacherStudents('class-a', 'year-a', null)
+  const rosterQueries = calls.map((url) => new URL(url).searchParams)
+  assert.equal(rosterQueries[0].get('classId'), 'class-a')
+  assert.equal(rosterQueries[0].get('academicYearId'), 'year-a')
+  assert.equal(rosterQueries[0].get('classSubjectId'), 'subject-math')
+  assert.equal(rosterQueries[1].get('classSubjectId'), 'null')
 })
 
 test('Admin CBT helpers cover exam drafts, lifecycle actions and school-scoped attempts', async () => {

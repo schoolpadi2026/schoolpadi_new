@@ -21,6 +21,9 @@ export interface AuthCandidate {
   student_id: string | null;
   student_status: string | null;
   student_name: string | null;
+  staff_id?: string | null;
+  staff_status?: string | null;
+  staff_name?: string | null;
 }
 
 export interface AuthPrincipal {
@@ -34,6 +37,8 @@ export interface AuthPrincipal {
   roles: string[];
   studentId: string | null;
   studentName: string | null;
+  staffId?: string | null;
+  staffName?: string | null;
   mustChangePassword: boolean;
 }
 
@@ -55,18 +60,18 @@ export interface AuthRepository {
 
 type PrincipalRow = {
   user_id: string; email: string | null; membership_id: string; school_id: string; school_code: string;
-  school_name: string; portal_type: PortalType; roles: string[]; student_id: string | null; student_name: string | null; must_change_password: boolean;
+  school_name: string; portal_type: PortalType; roles: string[]; student_id: string | null; student_name: string | null; staff_id?: string | null; staff_status?: string | null; staff_name?: string | null; must_change_password: boolean;
 };
 
-const adminRoleClause = "lower(r.name) = 'school_admin'";
+const adminRoleClause = "lower(r.name) IN ('school_admin','teacher')";
 const studentRoleClause = "lower(r.name) = 'student'";
 const rolesSql = `ARRAY(SELECT lower(r2.name) FROM membership_roles mr2 JOIN roles r2 ON r2.id=mr2.role_id AND r2.school_id=mr2.school_id WHERE mr2.school_id=m.school_id AND mr2.school_membership_id=m.id)`;
 
 function candidateSql(portal: PortalType): string {
   const profileColumns = portal === 'student'
-    ? 'st.id AS student_id, st.status AS student_status, concat_ws(\' \',st.first_name,st.last_name) AS student_name'
-    : 'NULL::uuid AS student_id, NULL::text AS student_status, NULL::text AS student_name';
-  const profileJoin = portal === 'student' ? 'JOIN students st ON st.school_id=m.school_id AND st.user_id=u.id' : '';
+    ? 'st.id AS student_id,st.status AS student_status,concat_ws(\' \',st.first_name,st.last_name) AS student_name,NULL::uuid AS staff_id,NULL::text AS staff_status,NULL::text AS staff_name'
+    : 'NULL::uuid AS student_id,NULL::text AS student_status,NULL::text AS student_name,sf.id AS staff_id,sf.status AS staff_status,sf.full_name AS staff_name';
+  const profileJoin = portal === 'student' ? 'JOIN students st ON st.school_id=m.school_id AND st.user_id=u.id' : 'LEFT JOIN staff sf ON sf.school_id=m.school_id AND sf.user_id=u.id';
   const role = portal === 'admin' ? adminRoleClause : studentRoleClause;
   const identifierPredicate = portal === 'student'
     ? 'lower(st.admission_number)=lower($identifier)'
@@ -83,7 +88,7 @@ function principalFromRow(row: PrincipalRow): AuthPrincipal {
   return {
     userId: row.user_id, email: row.email, membershipId: row.membership_id, schoolId: row.school_id,
     schoolCode: row.school_code, schoolName: row.school_name, portal: row.portal_type,
-    roles: row.roles ?? [], studentId: row.student_id, studentName: row.student_name, mustChangePassword: row.must_change_password,
+    roles: row.roles ?? [], studentId: row.student_id, studentName: row.student_name, staffId: row.staff_id ?? null, staffName: row.staff_name ?? null, mustChangePassword: row.must_change_password,
   };
 }
 
@@ -92,16 +97,18 @@ async function getPrincipal(transaction: Transaction, sessionId: string, now: Da
     SELECT u.id AS user_id,u.email,m.id AS membership_id,s.id AS school_id,s.code AS school_code,s.name AS school_name,
       a.portal_type,${rolesSql} AS roles,u.must_change_password,
       CASE WHEN a.portal_type='student' THEN st.id ELSE NULL::uuid END AS student_id,
-      CASE WHEN a.portal_type='student' THEN concat_ws(' ',st.first_name,st.last_name) ELSE NULL::text END AS student_name
+      CASE WHEN a.portal_type='student' THEN concat_ws(' ',st.first_name,st.last_name) ELSE NULL::text END AS student_name,
+      sf.id AS staff_id,sf.status AS staff_status,sf.full_name AS staff_name
     FROM auth_sessions a JOIN users u ON u.id=a.user_id
     JOIN school_memberships m ON m.id=a.membership_id AND m.school_id=a.school_id AND m.user_id=u.id
     JOIN schools s ON s.id=a.school_id
     LEFT JOIN students st ON st.school_id=m.school_id AND st.user_id=u.id AND st.status='active'
+    LEFT JOIN staff sf ON sf.school_id=m.school_id AND sf.user_id=u.id
     WHERE a.id=$sessionId AND a.revoked_at IS NULL AND a.expires_at>$now AND u.status='active' AND m.status='active' AND s.status='active'
     FOR UPDATE OF a`, { bind: { sessionId, now }, type: QueryTypes.SELECT, transaction });
   const row = rows[0];
   if (!row) return null;
-  if (row.portal_type === 'admin' && !row.roles.includes('school_admin')) return null;
+  if (row.portal_type === 'admin' && !row.roles.includes('school_admin') && !(row.roles.includes('teacher') && row.staff_id && row.staff_status === 'active')) return null;
   if (row.portal_type === 'student' && (!row.roles.includes('student') || !row.student_id)) return null;
   return principalFromRow(row);
 }

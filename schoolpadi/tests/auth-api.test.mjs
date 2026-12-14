@@ -8,7 +8,7 @@ import ts from 'typescript'
 const source = await readFile(new URL('../lib/schoolpadi-auth-api.ts', import.meta.url), 'utf8')
 const compiled = ts.transpile(source, { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 })
 const api = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
-const { apiRequest, getAccessToken, getCurrentUser, hasPortalAccess, login, logout, restoreSession, SchoolPadiApiError, setAccessToken, validateUser } = api
+const { activateStudentAccount, activateStaffAccount, apiRequest, getAccessToken, getCurrentUser, hasPortalAccess, login, logout, restoreSession, SchoolPadiApiError, setAccessToken, validateUser } = api
 
 const originalFetch = globalThis.fetch
 const originalApiUrl = process.env.NEXT_PUBLIC_SCHOOLPADI_API_URL
@@ -45,6 +45,40 @@ test('student login sends only credentials, includes the refresh cookie and keep
   assert.deepEqual(JSON.parse(String(request?.body)), { identifier: 'BFA/2024/0421', password: 'private-password' })
 })
 
+test('student activation submits the fragment token only in the API request body', async () => {
+  let url
+  let request
+  globalThis.fetch = async (input, init) => {
+    url = String(input)
+    request = init
+    return jsonResponse({ data: { activated: true } })
+  }
+  const result = await activateStudentAccount('single-use-activation-token', 'ChosenStudentPassword123')
+  assert.deepEqual(result, { activated: true })
+  assert.ok(url.endsWith('/auth/student/activate'))
+  assert.equal(new URL(url).search, '')
+  assert.equal(new URL(url).hash, '')
+  assert.equal(request?.method, 'POST')
+  assert.deepEqual(JSON.parse(String(request?.body)), { token: 'single-use-activation-token', newPassword: 'ChosenStudentPassword123' })
+})
+
+test('staff activation submits the fragment token only in the API request body', async () => {
+  let url
+  let request
+  globalThis.fetch = async (input, init) => {
+    url = String(input)
+    request = init
+    return jsonResponse({ data: { activated: true } })
+  }
+  const result = await activateStaffAccount('single-use-staff-token', 'ChosenStaffPassword123')
+  assert.deepEqual(result, { activated: true })
+  assert.ok(url.endsWith('/auth/staff/activate'))
+  assert.equal(new URL(url).search, '')
+  assert.equal(new URL(url).hash, '')
+  assert.equal(request?.method, 'POST')
+  assert.deepEqual(JSON.parse(String(request?.body)), { token: 'single-use-staff-token', newPassword: 'ChosenStaffPassword123' })
+})
+
 test('admin login uses the existing admin endpoint and requires the school_admin role', async () => {
   let url
   globalThis.fetch = async (input) => {
@@ -55,6 +89,34 @@ test('admin login uses the existing admin endpoint and requires the school_admin
   }
   await login('admin', 'admin@example.test', 'secret')
   assert.ok(url.endsWith('/auth/admin/login'))
+})
+
+test('teacher can use the existing admin login through email and receives no admin role elevation', async () => {
+  let url
+  globalThis.fetch = async (input) => {
+    url = String(input)
+    return jsonResponse({ data: { accessToken: 'teacher-token', tokenType: 'Bearer', expiresIn: 600, user: {
+      ...student, email: 'teacher@example.test', portal: 'admin', roles: ['teacher'], student: null,
+      staff: { id: 'staff-1', name: 'Teacher One' },
+    } } })
+  }
+  const result = await login('admin', 'teacher@example.test', 'secret')
+  assert.ok(url.endsWith('/auth/admin/login'))
+  assert.deepEqual(result.user.roles, ['teacher'])
+  assert.equal(hasPortalAccess(result.user, 'admin'), true)
+  assert.equal(hasPortalAccess({ ...result.user, staff: null }, 'admin'), false)
+})
+
+test('staff activation submits the fragment token only in the request body', async () => {
+  let url
+  let request
+  globalThis.fetch = async (input, init) => { url = String(input); request = init; return jsonResponse({ data: { activated: true } }) }
+  const result = await activateStaffAccount('single-use-staff-token', 'ChosenTeacherPassword123')
+  assert.deepEqual(result, { activated: true })
+  assert.ok(url.endsWith('/auth/staff/activate'))
+  assert.equal(new URL(url).search, '')
+  assert.equal(new URL(url).hash, '')
+  assert.deepEqual(JSON.parse(String(request?.body)), { token: 'single-use-staff-token', newPassword: 'ChosenTeacherPassword123' })
 })
 
 test('login rejects a principal that has the wrong portal role', () => {

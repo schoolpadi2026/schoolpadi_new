@@ -5,14 +5,14 @@ import Link from 'next/link'
 import { toast } from 'sonner'
 import {
   GraduationCap, LogOut, Bell, Trophy, CalendarCheck, Wallet, BookOpen,
-  Sparkles, TrendingUp, Clock, CreditCard, Download, ArrowRight, Star,
+  Sparkles, TrendingUp, Clock, Download, ArrowRight, Star,
   LayoutDashboard, ClipboardList, CalendarRange, Settings, CheckCircle2, XCircle, PenSquare,
 } from 'lucide-react'
 import { CbtExam } from '@/components/portal/cbt-exam'
 import { PortalGuard } from '@/components/auth/portal-guard'
 import { usePortalAuth } from '@/lib/portal-auth'
 import {
-  getStudentReportCard, loadStudentViewData, updateStudentSettings,
+  getStudentReportCard, loadStudentViewData, updateStudentSettings, initializeStudentPayment,
   type StudentFees, type StudentSettingsUpdate, type StudentTimetableEntry,
   type StudentView, type StudentViewData, type StudentReportCard,
 } from '@/lib/student-portal-api'
@@ -58,6 +58,9 @@ export default function StudentPortalPage() {
   const [reportCard, setReportCard] = useState<StudentReportCard | null>(null)
   const [reportCardLoading, setReportCardLoading] = useState(false)
   const [reportCardError, setReportCardError] = useState<string | null>(null)
+  const [paymentAmounts, setPaymentAmounts] = useState<Record<string, string>>({})
+  const [payingInvoiceId, setPayingInvoiceId] = useState<string | null>(null)
+  const [paymentError, setPaymentError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!dataView || !studentId) return
@@ -123,6 +126,21 @@ export default function StudentPortalPage() {
       toast.error(message)
     } finally {
       setReportCardLoading(false)
+    }
+  }
+
+  const startCheckout = async (invoiceId: string, amount: string) => {
+    setPayingInvoiceId(invoiceId)
+    setPaymentError(null)
+    try {
+      const checkout = await initializeStudentPayment(invoiceId, amount)
+      window.location.assign(checkout.authorizationUrl)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to start checkout.'
+      setPaymentError(message)
+      toast.error(message)
+    } finally {
+      setPayingInvoiceId(null)
     }
   }
 
@@ -215,13 +233,18 @@ export default function StudentPortalPage() {
             <div className="flex justify-between"><span className="text-slate-600">Paid</span><span>{formatMoney(invoice.paid, invoice.currency)}</span></div>
             <div className="flex justify-between"><span className="text-slate-600">Balance due</span><span className="font-bold text-rose-600">{formatMoney(invoice.balance, invoice.currency)}</span></div>
             <div className="mt-2 h-2 rounded-full bg-slate-200 overflow-hidden"><div className="h-full bg-green-500 rounded-full" style={{ width: `${invoiced > 0 ? Math.max(0, Math.min(100, (paidAmount / invoiced) * 100)) : 0}%` }} /></div>
+            {(numberValue(invoice.balance) ?? 0) > 0 && invoice.currency === 'NGN' && <div className="mt-3 flex flex-wrap items-end gap-2">
+              <label className="flex-1 min-w-32 text-xs text-slate-600">Pay part of the balance
+                <input aria-label={`Partial payment for ${invoice.invoice_number}`} inputMode="decimal" placeholder={`Up to ${invoice.balance}`} value={paymentAmounts[invoice.id] ?? ''} onChange={(event) => setPaymentAmounts((values) => ({ ...values, [invoice.id]: event.target.value }))} className="mt-1 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900" />
+              </label>
+              <button disabled={payingInvoiceId !== null} onClick={() => startCheckout(invoice.id, String(invoice.balance))} className="rounded-full bg-amber-500 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60">{payingInvoiceId === invoice.id ? 'Opening…' : 'Pay full balance'}</button>
+              {paymentAmounts[invoice.id] && <button disabled={payingInvoiceId !== null} onClick={() => startCheckout(invoice.id, paymentAmounts[invoice.id]!)} className="rounded-full border border-amber-500 px-4 py-2.5 text-sm font-semibold text-amber-700 disabled:opacity-60">Pay amount</button>}
+            </div>}
           </div>
         })}
       </div> : emptyMessage('No current invoices are available.')}
-      <button disabled title="Online payment is unavailable" className="mt-4 inline-flex items-center justify-center gap-1.5 rounded-full bg-slate-300 text-white text-sm font-semibold px-4 py-2.5 cursor-not-allowed">
-        <CreditCard className="w-4 h-4" /> Online payment unavailable
-      </button>
-      <p className="mt-2 text-xs text-muted-foreground">Please contact your school to arrange payment.</p>
+      {paymentError && <p role="alert" className="mt-3 text-sm text-rose-600">{paymentError}</p>}
+      <p className="mt-2 text-xs text-muted-foreground">Payments are confirmed by Paystack and reflected here after verification.</p>
     </div>
   )
 
@@ -384,7 +407,7 @@ export default function StudentPortalPage() {
                       <th className="pb-2 font-medium">Date</th>
                       <th className="pb-2 font-medium">Description</th>
                       <th className="pb-2 font-medium">Amount</th>
-                      <th className="pb-2 font-medium">Status</th>
+                      <th className="pb-2 font-medium">Status / reference</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -392,7 +415,7 @@ export default function StudentPortalPage() {
                       <td className="py-3 text-slate-600">{formatDate(payment.date)}</td>
                       <td className="py-3 font-medium text-slate-800">{payment.description}</td>
                       <td className="py-3 font-semibold text-slate-900">{formatMoney(payment.amount, payment.currency)}</td>
-                      <td className="py-3"><span className={`px-2 py-0.5 rounded text-xs font-semibold ${payment.status === 'confirmed' ? 'bg-green-50 text-green-700' : payment.status === 'failed' || payment.status === 'refunded' ? 'bg-rose-50 text-rose-600' : 'bg-amber-50 text-amber-700'}`}>{payment.status}</span></td>
+                      <td className="py-3"><span className={`px-2 py-0.5 rounded text-xs font-semibold ${payment.status === 'confirmed' ? 'bg-green-50 text-green-700' : payment.status === 'failed' || payment.status === 'refunded' ? 'bg-rose-50 text-rose-600' : 'bg-amber-50 text-amber-700'}`}>{payment.status}</span>{payment.provider_reference && <span className="ml-2 text-xs text-slate-500">{payment.provider_reference}</span>}</td>
                     </tr>)}
                     {feeData.payments.length === 0 && <tr><td colSpan={4}>{emptyMessage('No payment records are available yet.')}</td></tr>}
                   </tbody>

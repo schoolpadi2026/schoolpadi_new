@@ -9,6 +9,11 @@ import { validateBody } from '../middleware/validate-request.js';
 import { sequelize } from '../config/database.js';
 import { QueryTypes } from 'sequelize';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
+import { studentActivationService } from '../auth/student-activation.js';
+import { createRateLimiter, credentialKey, identifierKey, resolveClientIp, tokenKey, userKey } from '../auth/rate-limit.js';
+import { rateLimitStore } from '../auth/rate-limit-store.js';
+import { staffActivationService } from '../auth/staff-activation.js';
+import { studentAdmissionNumberSchema } from '../portals/schemas.js';
 
 const repository = new SequelizeAuthRepository();
 const auth = new AuthService(repository, {
@@ -17,15 +22,15 @@ const auth = new AuthService(repository, {
   refreshTtlDays: env.REFRESH_TOKEN_TTL_DAYS,
 });
 
-const identifierSchema = z.string().trim().min(1).max(320).refine((value) => !/[\u0000-\u001f\u007f]/.test(value));
+const identifierSchema = (max: number) => z.string().trim().min(1).max(max).refine((value) => !/[\u0000-\u001f\u007f]/.test(value));
 const adminLoginSchema = z.object({
-  identifier: identifierSchema.refine((value) => value.includes('@')
+  identifier: identifierSchema(320).refine((value) => value.includes('@')
     ? z.email().safeParse(value).success
     : /^[a-z0-9][a-z0-9_-]{0,39}$/i.test(value)),
   password: z.string().min(1).max(1024),
 }).strict();
-const studentLoginSchema = z.object({
-  identifier: identifierSchema.regex(/^[a-z0-9][a-z0-9._/-]{0,63}$/i),
+export const studentLoginSchema = z.object({
+  identifier: studentAdmissionNumberSchema,
   password: z.string().min(1).max(1024),
 }).strict();
 const emptySchema = z.preprocess((value) => value ?? {}, z.object({}).strict());
@@ -33,9 +38,46 @@ const changePasswordSchema = z.object({
   currentPassword: z.string().min(1).max(1024),
   newPassword: z.string().min(12).max(128).regex(/[a-z]/).regex(/[A-Z]/).regex(/[0-9]/),
 }).strict().refine((value) => value.currentPassword !== value.newPassword, { path: ['newPassword'], message: 'Choose a new password.' });
+const studentActivationSchema = z.object({
+  token: z.string().min(40).max(100).regex(/^[A-Za-z0-9_-]+$/),
+  newPassword: z.string().min(12).max(128).regex(/[a-z]/).regex(/[A-Z]/).regex(/[0-9]/),
+}).strict();
 
 const REFRESH_COOKIE = 'schoolpadi_refresh';
 const cookiePath = '/api/v1/auth';
+
+const adminLoginLimiter = createRateLimiter({ policy: 'admin-login', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 120, windowMs: 60_000 },
+  { name: 'account-and-ip', limit: 10, windowMs: 15 * 60_000, identity: (request) => { const id = identifierKey(request), ip = resolveClientIp(request); return id && ip ? `${ip}\0${id}` : null; } },
+] });
+const studentLoginLimiter = createRateLimiter({ policy: 'student-login', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 300, windowMs: 60_000 },
+  { name: 'account-and-ip', limit: 10, windowMs: 15 * 60_000, identity: (request) => { const id = identifierKey(request), ip = resolveClientIp(request); return id && ip ? `${ip}\0${id}` : null; } },
+] });
+const studentActivationLimiter = createRateLimiter({ policy: 'student-activation', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 120, windowMs: 60_000 },
+  { name: 'token', limit: 5, windowMs: 60_000, identity: tokenKey },
+] });
+const staffActivationLimiter = createRateLimiter({ policy: 'staff-activation', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 120, windowMs: 60_000 },
+  { name: 'token', limit: 5, windowMs: 60_000, identity: tokenKey },
+] });
+const refreshLimiter = createRateLimiter({ policy: 'refresh', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 300, windowMs: 60_000 },
+  { name: 'credential', limit: 60, windowMs: 60_000, identity: credentialKey },
+] });
+const logoutLimiter = createRateLimiter({ policy: 'logout', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 120, windowMs: 60_000 },
+  { name: 'credential', limit: 30, windowMs: 60_000, identity: credentialKey },
+] });
+const changePasswordLimiter = createRateLimiter({ policy: 'change-password', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 60, windowMs: 60_000 },
+  { name: 'account', limit: 10, windowMs: 15 * 60_000, identity: userKey },
+] });
+const logoutAllLimiter = createRateLimiter({ policy: 'logout-all', store: rateLimitStore, rules: [
+  { name: 'ip', limit: 60, windowMs: 60_000 },
+  { name: 'account', limit: 10, windowMs: 60_000, identity: userKey },
+] });
 
 function readRefreshCookie(request: Request): string | null {
   const header = request.headers.cookie;
@@ -80,6 +122,7 @@ function publicUser(result: Awaited<ReturnType<AuthService['login']>>) {
     roles: principal.roles,
     school: { id: principal.schoolId, code: principal.schoolCode, name: principal.schoolName },
     student: principal.studentId ? { id: principal.studentId, name: principal.studentName } : null,
+    staff: principal.staffId ? { id: principal.staffId, name: principal.staffName } : null,
     mustChangePassword: principal.mustChangePassword,
   };
 }
@@ -111,10 +154,30 @@ function loginHandler(portal: PortalType) {
 export const authRouter = Router();
 authRouter.use((_request, response, next) => { response.setHeader('Cache-Control', 'no-store'); response.setHeader('Pragma', 'no-cache'); next(); });
 
-authRouter.post('/admin/login', requireAllowedOrigin, validateBody(adminLoginSchema), loginHandler('admin'));
-authRouter.post('/student/login', requireAllowedOrigin, validateBody(studentLoginSchema), loginHandler('student'));
+authRouter.post('/admin/login', adminLoginLimiter, requireAllowedOrigin, validateBody(adminLoginSchema), loginHandler('admin'));
+authRouter.post('/student/login', studentLoginLimiter, requireAllowedOrigin, validateBody(studentLoginSchema), loginHandler('student'));
 
-authRouter.post('/refresh', requireAllowedOrigin, validateBody(emptySchema), async (request, response) => {
+authRouter.post('/student/activate', studentActivationLimiter, requireAllowedOrigin, validateBody(studentActivationSchema), async (request, response) => {
+  const { token, newPassword } = request.body as z.infer<typeof studentActivationSchema>;
+  const activated = await studentActivationService.activate(token, newPassword);
+  if (!activated) {
+    response.status(400).json({ error: { code: 'ACTIVATION_LINK_INVALID', message: 'This activation link is invalid, expired, or already used. Contact your school for a new link.' } });
+    return;
+  }
+  response.status(200).json({ data: { activated: true } });
+});
+
+authRouter.post('/staff/activate', staffActivationLimiter, requireAllowedOrigin, validateBody(studentActivationSchema), async (request, response) => {
+  const { token, newPassword } = request.body as z.infer<typeof studentActivationSchema>;
+  const activated = await staffActivationService.activate(token, newPassword);
+  if (!activated) {
+    response.status(400).json({ error: { code: 'ACTIVATION_LINK_INVALID', message: 'This activation link is invalid, expired, or already used. Contact your school administrator for help.' } });
+    return;
+  }
+  response.status(200).json({ data: { activated: true } });
+});
+
+authRouter.post('/refresh', refreshLimiter, requireAllowedOrigin, validateBody(emptySchema), async (request, response) => {
   const result = await auth.refresh(readRefreshCookie(request));
   if (!result) {
     clearRefreshCookie(response);
@@ -130,11 +193,12 @@ authRouter.get('/me', requireAuth(repository), (request, response) => {
     id: principal.userId, email: principal.email, portal: principal.portal, roles: principal.roles,
     school: { id: principal.schoolId, code: principal.schoolCode },
     student: principal.studentId ? { id: principal.studentId, name: principal.studentName } : null,
+    staff: principal.staffId ? { id: principal.staffId, name: principal.staffName } : null,
     mustChangePassword: principal.mustChangePassword,
   } } });
 });
 
-authRouter.post('/change-password', requireAllowedOrigin, validateBody(changePasswordSchema), requireAuth(repository, 'admin'), requireRole('school_admin'), async (request, response) => {
+authRouter.post('/change-password', requireAllowedOrigin, validateBody(changePasswordSchema), requireAuth(repository, 'admin'), requireRole('school_admin'), changePasswordLimiter, async (request, response) => {
   const principal = request.auth!;
   const { currentPassword, newPassword } = request.body as z.infer<typeof changePasswordSchema>;
   const users = await sequelize.query<{ password_hash: string; must_change_password: boolean; temporary_password_expires_at: Date | null }>(
@@ -166,13 +230,13 @@ authRouter.post('/change-password', requireAllowedOrigin, validateBody(changePas
   response.status(200).json({ data: { changed: true } });
 });
 
-authRouter.post('/logout', requireAllowedOrigin, validateBody(emptySchema), async (request, response) => {
+authRouter.post('/logout', logoutLimiter, requireAllowedOrigin, validateBody(emptySchema), async (request, response) => {
   await auth.revokeRefresh(readRefreshCookie(request));
   clearRefreshCookie(response);
   response.status(200).json({ data: { loggedOut: true } });
 });
 
-authRouter.post('/logout-all', requireAllowedOrigin, validateBody(emptySchema), requireAuth(repository), requireRole('school_admin', 'student'), async (request, response) => {
+authRouter.post('/logout-all', requireAllowedOrigin, validateBody(emptySchema), requireAuth(repository), requireRole('school_admin', 'teacher', 'student'), logoutAllLimiter, async (request, response) => {
   await auth.revokeMembershipSessions(request.auth!);
   clearRefreshCookie(response);
   response.status(200).json({ data: { loggedOut: true } });

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 const cleanText = (max: number) => z.string().trim().min(1).max(max);
+export const studentAdmissionNumberSchema = cleanText(64).refine((value) => !/[\u0000-\u001f\u007f]/.test(value));
 const nullableEmail = z.preprocess(
   (value) =>
     typeof value === "string" && value.trim() === ""
@@ -49,6 +50,11 @@ export const createStaffSchema = z
     phone: nullablePhone,
   })
   .strict();
+export const createTeacherSchema = z.object({
+  fullName: cleanText(200),
+  email: requiredEmail,
+  phone: nullablePhone,
+}).strict();
 export const updateStaffSchema = createStaffSchema
   .extend({ status: z.enum(["active", "inactive"]) })
   .strict();
@@ -91,7 +97,7 @@ const studentEnrollmentSchema = z
   })
   .strict();
 const studentProfileFields = {
-  admissionNumber: cleanText(64),
+  admissionNumber: studentAdmissionNumberSchema,
   firstName: cleanText(100),
   lastName: cleanText(100),
   gender: z.enum(["female", "male", "other"]).nullable(),
@@ -102,9 +108,12 @@ const studentProfileFields = {
 export const createStudentSchema = z
   .object({
     ...studentProfileFields,
-    initialPassword: z.string().min(12).max(128),
   })
-  .strict();
+  .strict()
+  .refine((value) => Boolean(value.guardian.email), {
+    message: "A valid parent or guardian email is required to activate the Student Portal account.",
+    path: ["guardian", "email"],
+  });
 export const updateStudentSchema = z.object(studentProfileFields).strict();
 const academicYearFields = {
   name: cleanText(40),
@@ -155,6 +164,10 @@ export const createAssessmentSchema = resultsContextSchema.extend({ name: cleanT
 export const assessmentScoresSchema = z.object({ scores: z.array(z.object({ studentId: z.uuid(), score: z.number().finite().min(0).max(99999.99).nullable() }).strict()).min(1).max(1000) }).strict().refine((value) => new Set(value.scores.map((item) => item.studentId)).size === value.scores.length, { message: "Each student may appear only once." });
 export const attendanceSessionContextSchema = z.object({ classId: z.uuid(), academicYearId: z.uuid(), termId: z.uuid(), heldOn: z.iso.date() }).strict();
 export const attendanceSessionQuerySchema = attendanceSessionContextSchema;
+export const teacherRosterQuerySchema = z.object({
+  classId: z.uuid(), academicYearId: z.uuid(),
+  classSubjectId: z.preprocess((value) => value === 'null' ? null : value, z.uuid().nullable()),
+}).strict();
 export const attendanceMarksSchema = z.object({ records: z.array(z.object({ studentId: z.uuid(), status: z.enum(["present", "absent", "late", "excused"]) }).strict()).min(1).max(1000) }).strict().refine((value) => new Set(value.records.map((record) => record.studentId)).size === value.records.length, { message: "Each student may appear only once." });
 const timetableFields = { classId: z.uuid(), academicYearId: z.uuid(), termId: z.uuid().nullable(), classSubjectId: z.uuid().nullable(), staffId: z.uuid().nullable(), weekday: z.number().int().min(1).max(5), startsAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/), endsAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/), label: cleanText(120) };
 export const timetableEntrySchema = z.object(timetableFields).strict().refine((value) => value.startsAt < value.endsAt, { message: "End time must be after start time.", path: ["endsAt"] });
@@ -164,6 +177,8 @@ export const updateFeeItemSchema = feeItemSchema.extend({ active: z.boolean() })
 export const feeItemsQuerySchema = z.object({ academicYearId: z.uuid() }).strict();
 export const invoiceGenerationSchema = z.object({ academicYearId: z.uuid(), termId: z.uuid().nullable(), classId: z.uuid().nullable(), studentIds: z.array(z.uuid()).max(1000), feeItemIds: z.array(z.uuid()).min(1).max(100), dueOn: z.iso.date().nullable() }).strict().refine((value) => (value.classId !== null) !== (value.studentIds.length > 0), { message: "Choose either one class or one or more students." }).refine((value) => new Set(value.studentIds).size === value.studentIds.length, { message: "Each student may only be selected once." }).refine((value) => new Set(value.feeItemIds).size === value.feeItemIds.length, { message: "Each fee item may only be selected once." });
 export const manualPaymentSchema = z.object({ amount: moneyValue.refine((value) => !/^0+(?:\.0{1,2})?$/.test(value), { message: "Payment amount must be greater than zero." }), method: cleanText(40), providerReference: z.string().trim().max(120).nullable() }).strict();
+export const onlinePaymentSchema = z.object({ invoiceId: z.uuid(), amount: moneyValue.refine((value) => !/^0+(?:\.0{1,2})?$/.test(value), { message: "Payment amount must be greater than zero." }) }).strict();
+export const paymentReferenceSchema = z.object({ reference: z.string().trim().min(1).max(120).regex(/^SP-[0-9a-f-]{36}$/i) }).strict();
 export const classSubjectQuerySchema = z
   .object({ academicYearId: z.uuid() })
   .strict();

@@ -194,3 +194,24 @@ test('report-card endpoint returns data, without pretending to download a PDF', 
   assert.equal(report.term, 'First Term')
   assert.ok(url.endsWith('/portal/student/report-card'))
 })
+
+test('Paystack checkout and callback use the authenticated student fee endpoints', async () => {
+  process.env.NEXT_PUBLIC_SCHOOLPADI_API_URL = 'https://api.schoolpadi.test/api/v1'
+  auth.setAccessToken('student-access-token')
+  const calls = []
+  globalThis.fetch = async (input, init) => {
+    calls.push({ url: String(input), init })
+    return jsonResponse(calls.length === 1
+      ? { authorizationUrl: 'https://checkout.paystack.com/access', reference: 'SP-ref' }
+      : { status: 'confirmed', reference: 'SP-ref' })
+  }
+  const checkout = await studentApi.initializeStudentPayment('invoice-id', '125.50')
+  const verified = await studentApi.verifyStudentPayment(checkout.reference)
+  assert.equal(checkout.authorizationUrl, 'https://checkout.paystack.com/access')
+  assert.equal(verified.status, 'confirmed')
+  assert.equal(calls[0].url, 'https://api.schoolpadi.test/api/v1/portal/student/fees/payments')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { invoiceId: 'invoice-id', amount: '125.50' })
+  assert.equal(calls[1].url, 'https://api.schoolpadi.test/api/v1/portal/student/fees/payments/verify')
+  assert.deepEqual(JSON.parse(calls[1].init.body), { reference: 'SP-ref' })
+  assert.ok(calls.every(({ init }) => new Headers(init.headers).get('Authorization') === 'Bearer student-access-token'))
+})

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { CheckCircle2, Pencil, Plus, Trash2, X } from 'lucide-react'
-import { createAdminTeacher, createAdminTeacherAssignment, getAdminTeacher, loadAdminSettings, loadAdminViewData, loadClassSubjectOptions, loadAdminTeacherAssignments, removeAdminTeacherAssignment, updateAdminTeacher, updateAdminTeacherAssignment, type AdminClass, type AdminClassSubjectOptions, type AdminSettings, type AdminTeacher, type AdminTeacherAssignment } from '@/lib/admin-portal-api'
+import { createAdminTeacher, createAdminTeacherAssignment, getAdminTeacher, loadAdminSettings, loadAdminViewData, loadClassSubjectOptions, loadAdminTeacherAssignments, removeAdminTeacherAssignment, resendTeacherActivation, updateAdminTeacher, updateAdminTeacherAssignment, type AdminClass, type AdminClassSubjectOptions, type AdminSettings, type AdminTeacher, type AdminTeacherAssignment } from '@/lib/admin-portal-api'
 
 const field = 'w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-green-500'
 
@@ -31,8 +31,11 @@ export function TeacherProfileDialog({ open, schoolId, teacher, onClose, onSaved
     try {
       const profile = { fullName: fullName.trim(), email: email.trim() || null, phone: phone.trim() || null }
       if (teacher) await updateAdminTeacher(schoolId, teacher.id, { ...profile, status })
-      else await createAdminTeacher(schoolId, profile)
-      toast.success(teacher ? 'Teacher details updated' : 'Teacher added')
+      else {
+        const created = await createAdminTeacher(schoolId, { ...profile, email: email.trim() })
+        toast.success(created.activation_email_status === 'provider_accepted' ? 'Teacher added. Email accepted by provider.' : 'Teacher added. Invitation queued.')
+      }
+      if (teacher) toast.success('Teacher details updated')
       onSaved(); onClose()
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to save teacher details.') }
     finally { setSaving(false) }
@@ -42,7 +45,7 @@ export function TeacherProfileDialog({ open, schoolId, teacher, onClose, onSaved
     <form onSubmit={(event) => void submit(event)} className="space-y-4 p-6">
       <label className="block text-sm font-medium text-slate-700">Full name<input autoFocus required maxLength={200} value={fullName} onChange={(event) => setFullName(event.target.value)} className={`${field} mt-1`} /></label>
       <div className="grid gap-4 sm:grid-cols-2">
-        <label className="block text-sm font-medium text-slate-700">Email <span className="font-normal text-slate-400">(optional)</span><input type="email" maxLength={320} value={email} onChange={(event) => setEmail(event.target.value)} className={`${field} mt-1`} /></label>
+        <label className="block text-sm font-medium text-slate-700">Email {!teacher && <span className="font-normal text-slate-400">(activation link sent here)</span>}<input required={!teacher} type="email" maxLength={320} value={email} readOnly={!!teacher?.has_portal_account} onChange={(event) => setEmail(event.target.value)} className={`${field} mt-1 ${teacher?.has_portal_account ? 'bg-slate-50 text-slate-500' : ''}`} /></label>
         <label className="block text-sm font-medium text-slate-700">Phone <span className="font-normal text-slate-400">(optional)</span><input maxLength={32} value={phone} onChange={(event) => setPhone(event.target.value)} className={`${field} mt-1`} /></label>
       </div>
       {teacher && <label className="block text-sm font-medium text-slate-700">Status<select value={status} onChange={(event) => setStatus(event.target.value as 'active' | 'inactive')} className={`${field} mt-1`}><option value="active">Active</option><option value="inactive">Inactive</option></select></label>}
@@ -52,20 +55,31 @@ export function TeacherProfileDialog({ open, schoolId, teacher, onClose, onSaved
   </DialogFrame>
 }
 
-export function TeacherDetailsDialog({ open, staffId, onClose, onEdit, onAssignments }: { open: boolean; staffId: string | null; onClose: () => void; onEdit: (teacher: AdminTeacher) => void; onAssignments: (teacher: AdminTeacher) => void }) {
+export function TeacherDetailsDialog({ open, schoolId, staffId, onClose, onEdit, onAssignments }: { open: boolean; schoolId:string; staffId: string | null; onClose: () => void; onEdit: (teacher: AdminTeacher) => void; onAssignments: (teacher: AdminTeacher) => void }) {
   const [teacher, setTeacher] = useState<AdminTeacher | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [resending,setResending]=useState(false)
   useEffect(() => {
     if (!open || !staffId) return
     let current = true
     void getAdminTeacher(staffId).then((result) => { if (current) setTeacher(result) }).catch((cause: unknown) => { if (current) setError(cause instanceof Error ? cause.message : 'Unable to load teacher details.') })
     return () => { current = false }
   }, [open, staffId])
+  const resend=async()=>{
+    if(!teacher||!['pending','expired'].includes(teacher.activation.activation_status))return
+    setResending(true);setError(null)
+    try { const result=await resendTeacherActivation(schoolId,teacher.id);setTeacher({...teacher,activation:{activation_status:'pending',activation_email_status:result.emailStatus,activation_expires_at:result.expiresAt,activation_email_accepted_at:result.emailAcceptedAt}});toast.success(result.emailStatus==='provider_accepted'?'Email accepted by provider':'Invitation queued') }
+    catch(cause){setError(cause instanceof Error?cause.message:'Unable to resend activation invitation.')}
+    finally{setResending(false)}
+  }
+  const activationLabel=(status:string)=>({not_linked:'Not linked',pending:'Pending activation',expired:'Invitation expired',activated:'Account activated',unavailable:'Unavailable'}[status]??'Unavailable')
+  const emailLabel=(status:string|null)=>status==='provider_accepted'?'Email accepted by provider':status==='queued'?'Invitation queued':status==='failed'?'Email failed / invitation not usable':'No invitation email'
   if (!open) return null
   return <DialogFrame title="Teacher Details" onClose={onClose}>
     {!teacher && !error ? <p className="p-8 text-center text-sm text-slate-500">Loading teacher details…</p> : error ? <p role="alert" className="p-6 text-sm text-red-600">{error}</p> : teacher && <div className="space-y-5 p-6">
       <div className="flex items-center gap-3"><div className="flex h-12 w-12 items-center justify-center rounded-full bg-green-100 font-bold text-green-700">{teacher.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</div><div><h4 className="font-display text-lg font-bold text-slate-900">{teacher.name}</h4><span className={`text-xs font-semibold ${teacher.status === 'active' ? 'text-green-700' : 'text-slate-500'}`}>{teacher.status}</span></div></div>
-      <dl className="grid gap-3 rounded-xl bg-slate-50 p-4 text-sm sm:grid-cols-2"><div><dt className="text-slate-500">Email</dt><dd className="font-medium text-slate-800">{teacher.email || 'Not provided'}</dd></div><div><dt className="text-slate-500">Phone</dt><dd className="font-medium text-slate-800">{teacher.phone || 'Not provided'}</dd></div><div><dt className="text-slate-500">Classes</dt><dd className="font-medium text-slate-800">{teacher.classes.join(', ') || 'No assignments'}</dd></div><div><dt className="text-slate-500">Subjects</dt><dd className="font-medium text-slate-800">{teacher.subjects.join(', ') || 'No subject assignments'}</dd></div></dl>
+      <dl className="grid gap-3 rounded-xl bg-slate-50 p-4 text-sm sm:grid-cols-2"><div><dt className="text-slate-500">Email</dt><dd className="font-medium text-slate-800">{teacher.email || 'Not provided'}</dd></div><div><dt className="text-slate-500">Phone</dt><dd className="font-medium text-slate-800">{teacher.phone || 'Not provided'}</dd></div><div><dt className="text-slate-500">Classes</dt><dd className="font-medium text-slate-800">{teacher.classes.join(', ') || 'No assignments'}</dd></div><div><dt className="text-slate-500">Subjects</dt><dd className="font-medium text-slate-800">{teacher.subjects.join(', ') || 'No subject assignments'}</dd></div><div><dt className="text-slate-500">Portal account</dt><dd className="font-medium text-slate-800">{activationLabel(teacher.activation.activation_status)}</dd></div><div><dt className="text-slate-500">Invitation email</dt><dd className="font-medium text-slate-800">{emailLabel(teacher.activation.activation_email_status)}</dd></div>{teacher.activation.activation_expires_at&&teacher.activation.activation_status!=='activated'&&<div className="sm:col-span-2"><dt className="text-slate-500">Invitation expires</dt><dd className="font-medium text-slate-800">{new Date(teacher.activation.activation_expires_at).toLocaleString()}</dd></div>}</dl>
+      {['pending','expired'].includes(teacher.activation.activation_status)&&<button type="button" disabled={resending} onClick={()=>void resend()} className="rounded-full bg-green-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">{resending?'Queueing…':'Resend invitation'}</button>}
       <div className="flex flex-wrap justify-end gap-2"><button type="button" onClick={() => onAssignments(teacher)} className="rounded-full border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700">Manage assignments</button><button type="button" onClick={() => onEdit(teacher)} className="rounded-full bg-green-600 px-4 py-2 text-sm font-semibold text-white">Edit details</button></div>
     </div>}
   </DialogFrame>

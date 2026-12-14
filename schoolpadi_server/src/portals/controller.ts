@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { z } from 'zod';
 import { PortalRepository } from "./repository.js";
 import {
   academicYearIdSchema,
@@ -14,7 +15,7 @@ import {
   attendanceMarksSchema,
   attendanceSessionContextSchema,
   attendanceSessionQuerySchema,
-  createStaffSchema,
+  createTeacherSchema,
   createStudentSchema,
   createSubjectSchema,
   createTermSchema,
@@ -22,6 +23,7 @@ import {
   staffAssignmentsQuerySchema,
   studentSettingsSchema,
   timetableEntrySchema,
+  teacherRosterQuerySchema,
   updateAcademicYearSchema,
   updateSubjectSchema,
   updateStaffSchema,
@@ -32,9 +34,14 @@ import {
   feeItemsQuerySchema,
   invoiceGenerationSchema,
   manualPaymentSchema,
+  onlinePaymentSchema,
+  paymentReferenceSchema,
 } from "./schemas.js";
+import { PaystackService } from './paystack.js';
 import { CbtRepository } from "./cbt-repository.js";
 import { StudentAdmissionService } from "./student-admission-service.js";
+import { TeacherProvisioningService } from './teacher-provisioning-service.js';
+import { ActivationManagementService } from './activation-management-service.js';
 import {
   answerSchema,
   examListQuerySchema,
@@ -47,12 +54,28 @@ export class PortalController {
     private readonly repository: PortalRepository,
     private readonly cbt = new CbtRepository(),
     private readonly studentAdmission = new StudentAdmissionService(repository),
+    private readonly teacherProvisioning = new TeacherProvisioningService(repository),
+    private readonly payments = new PaystackService(repository),
+    private readonly activationManagement = new ActivationManagementService(repository),
   ) {}
   private school(request: Request): string {
     return request.auth!.schoolId;
   }
   private student(request: Request): string {
     return request.auth!.studentId!;
+  }
+  private staff(request: Request): string {
+    return request.auth!.staffId!;
+  }
+  private async teacherAccess(request: Request, response: Response, classId: string, yearId: string, classSubjectId?: string | null): Promise<boolean> {
+    const allowed = await this.repository.teacherCanTeach(this.school(request), this.staff(request), classId, yearId, classSubjectId);
+    if (!allowed) response.status(403).json({ error: { code: 'TEACHER_ASSIGNMENT_REQUIRED', message: 'You are not assigned to this class or subject.' } });
+    return allowed;
+  }
+  private async teacherAttendanceAccess(request: Request, response: Response, classId: string, yearId: string): Promise<boolean> {
+    const allowed = await this.repository.teacherCanManageAttendance(this.school(request), this.staff(request), classId, yearId);
+    if (!allowed) response.status(403).json({ error: { code: 'TEACHER_CLASS_WIDE_ASSIGNMENT_REQUIRED', message: 'A class-wide assignment is required to manage attendance for this class.' } });
+    return allowed;
   }
   private async send(response: Response, value: Promise<unknown>) {
     response.json({ data: await value });
@@ -114,6 +137,18 @@ export class PortalController {
       }
       const code = error instanceof Error ? error.message : "";
       const errors: Record<string, { status: number; message: string }> = {
+        FRONTEND_BASE_URL_NOT_CONFIGURED: {
+          status: 503,
+          message: "Student activation links are unavailable because the frontend base URL is not configured.",
+        },
+        TEACHER_EMAIL_ALREADY_REGISTERED: {
+          status: 409,
+          message: "This email is already associated with a SchoolPadi account. Use a different email or resolve the existing account first.",
+        },
+        TEACHER_EMAIL_IMMUTABLE: {
+          status: 409,
+          message: "A teacher's login email cannot be changed here because it is their School Admin Portal sign-in identifier.",
+        },
         NOT_FOUND: {
           status: 404,
           message: "The requested school record was not found.",
@@ -180,6 +215,9 @@ export class PortalController {
           status: 409,
           message: "This school is not configured for Student Portal accounts. Ask a school administrator to complete account setup.",
         },
+        ACTIVATION_ALREADY_ACTIVE: { status: 409, message: "This account is already activated." },
+        ACTIVATION_UNAVAILABLE: { status: 409, message: "This account is not eligible for a new activation invitation." },
+        ACTIVATION_EMAIL_REQUIRED: { status: 422, message: "A valid guardian or staff email is required to send an activation invitation." },
       };
       const mapped = errors[code];
       if (mapped) {
@@ -202,7 +240,18 @@ export class PortalController {
     if (!data) { res.status(404).json({ error: { code: "NOT_FOUND", message: "Student not found in this school." } }); return; }
     res.json({ data });
   };
+  resendStudentActivation = async (req:Request,res:Response) => {
+    const id=uuidParamSchema.safeParse(req.params.studentId);
+    if(!id.success){res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Invalid student ID.'}});return;}
+    await this.mutation(res,this.activationManagement.resendStudent(this.school(req),id.data),{status:201});
+  };
   createStudent = async (req: Request, res: Response) => {
+    const guardianEmail = req.body && typeof req.body === 'object' && 'guardian' in req.body
+      && req.body.guardian && typeof req.body.guardian === 'object' ? req.body.guardian.email : null;
+    if (typeof guardianEmail !== 'string' || !z.email().safeParse(guardianEmail.trim()).success) {
+      res.status(422).json({ error: { code: "STUDENT_ACTIVATION_EMAIL_REQUIRED", message: "Enter a valid parent or guardian email to send the Student Portal activation link." } });
+      return;
+    }
     const body = createStudentSchema.safeParse(req.body);
     if (!body.success) { res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Invalid student admission details.", issues: body.error.issues.map(({ path, code }) => ({ path: path.map(String), code })) } }); return; }
     await this.mutation(res, this.studentAdmission.admit(this.school(req), body.data), { status: 201, duplicateCode: "STUDENT_ADMISSION_ALREADY_EXISTS", duplicateMessage: "A student with this admission number already exists in this school." });
@@ -221,10 +270,19 @@ export class PortalController {
     if (!data) { res.status(404).json({ error: { code: "NOT_FOUND", message: "Staff member not found in this school." } }); return; }
     res.json({ data });
   };
+  resendTeacherActivation = async (req:Request,res:Response) => {
+    const id=uuidParamSchema.safeParse(req.params.staffId);
+    if(!id.success){res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Invalid staff ID.'}});return;}
+    await this.mutation(res,this.activationManagement.resendTeacher(this.school(req),id.data),{status:201});
+  };
   createTeacher = async (req: Request, res: Response) => {
-    const body = createStaffSchema.safeParse(req.body);
-    if (!body.success) { res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Invalid staff details.", issues: body.error.issues.map(({ path, code }) => ({ path: path.map(String), code })) } }); return; }
-    await this.mutation(res, this.repository.createTeacher(this.school(req), body.data), { status: 201, duplicateCode: "STAFF_EMAIL_ALREADY_EXISTS", duplicateMessage: "A staff record with this email already exists in this school." });
+    const body = createTeacherSchema.safeParse(req.body);
+    if (!body.success) {
+      const emailIssue = body.error.issues.some(({ path }) => path[0] === 'email');
+      res.status(emailIssue ? 422 : 400).json({ error: { code: emailIssue ? 'TEACHER_EMAIL_REQUIRED' : 'VALIDATION_ERROR', message: emailIssue ? 'Enter a valid teacher email address to provision the School Admin Portal account.' : 'Invalid teacher details.', issues: body.error.issues.map(({ path, code }) => ({ path: path.map(String), code })) } });
+      return;
+    }
+    await this.mutation(res, this.teacherProvisioning.create(this.school(req), body.data), { status: 201, duplicateCode: "STAFF_EMAIL_ALREADY_EXISTS", duplicateMessage: "A staff record with this email already exists in this school." });
   };
   updateTeacher = async (req: Request, res: Response) => {
     const id = uuidParamSchema.safeParse(req.params.staffId), body = updateStaffSchema.safeParse(req.body);
@@ -1014,6 +1072,60 @@ export class PortalController {
   };
   timetable = (req: Request, res: Response) =>
     this.send(res, this.repository.timetable(this.school(req)));
+  teacherAssignmentsForSelf = (req: Request, res: Response) => this.send(res, this.repository.teacherAssignmentsForSelf(this.school(req), this.staff(req)));
+  teacherStudentsForSelf = async (req: Request, res: Response) => {
+    const query = teacherRosterQuerySchema.safeParse(req.query);
+    if (!query.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'A valid class, academic year and assignment subject are required.' } }); return; }
+    const rows = await this.repository.teacherStudents(this.school(req), this.staff(req), query.data.classId, query.data.academicYearId, query.data.classSubjectId);
+    if (!rows) { res.status(403).json({ error: { code: 'TEACHER_ASSIGNMENT_REQUIRED', message: 'You are not assigned to this class.' } }); return; }
+    res.json({ data: rows });
+  };
+  teacherTimetableForSelf = (req: Request, res: Response) => this.send(res, this.repository.teacherTimetable(this.school(req), this.staff(req)));
+  teacherAttendanceSession = async (req: Request, res: Response) => {
+    const parsed = attendanceSessionQuerySchema.safeParse(req.query);
+    if (!parsed.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Valid class, academic year, term and attendance date are required.' } }); return; }
+    if (!await this.teacherAttendanceAccess(req, res, parsed.data.classId, parsed.data.academicYearId)) return;
+    await this.mutation(res, this.repository.attendanceSession(this.school(req), parsed.data));
+  };
+  teacherOpenAttendanceSession = async (req: Request, res: Response) => {
+    const parsed = attendanceSessionContextSchema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Attendance session details are invalid.' } }); return; }
+    if (!await this.teacherAttendanceAccess(req, res, parsed.data.classId, parsed.data.academicYearId)) return;
+    await this.mutation(res, this.repository.openAttendanceSession(this.school(req), req.auth!.membershipId, parsed.data), { status: 201 });
+  };
+  teacherSaveAttendanceRecords = async (req: Request, res: Response) => {
+    const id = uuidParamSchema.safeParse(req.params.sessionId), body = attendanceMarksSchema.safeParse(req.body);
+    if (!id.success || !body.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Attendance records are invalid.' } }); return; }
+    const session = await this.repository.teacherAttendanceSessionContext(this.school(req), this.staff(req), id.data);
+    if (!session) { res.status(403).json({ error: { code: 'TEACHER_CLASS_WIDE_ASSIGNMENT_REQUIRED', message: 'A class-wide assignment is required to manage attendance for this session.' } }); return; }
+    await this.mutation(res, this.repository.saveAttendanceRecords(this.school(req), id.data, body.data.records));
+  };
+  teacherResultAssessments = async (req: Request, res: Response) => {
+    const parsed = resultsContextSchema.safeParse(req.query);
+    if (!parsed.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Valid result context is required.' } }); return; }
+    if (!await this.teacherAccess(req, res, parsed.data.classId, parsed.data.academicYearId, parsed.data.classSubjectId)) return;
+    await this.mutation(res, this.repository.resultAssessments(this.school(req), parsed.data));
+  };
+  teacherCreateResultAssessment = async (req: Request, res: Response) => {
+    const parsed = createAssessmentSchema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Assessment details are invalid.' } }); return; }
+    if (!await this.teacherAccess(req, res, parsed.data.classId, parsed.data.academicYearId, parsed.data.classSubjectId)) return;
+    await this.mutation(res, this.repository.createResultAssessment(this.school(req), parsed.data), { status: 201 });
+  };
+  teacherSaveResultScores = async (req: Request, res: Response) => {
+    const id = uuidParamSchema.safeParse(req.params.assessmentId), body = assessmentScoresSchema.safeParse(req.body);
+    if (!id.success || !body.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Assessment or score data is invalid.' } }); return; }
+    const context = await this.repository.teacherAssessmentContext(this.school(req), id.data);
+    if (!context || !await this.teacherAccess(req, res, context.class_id, context.academic_year_id, context.class_subject_id)) return;
+    await this.mutation(res, this.repository.saveResultScores(this.school(req), id.data, body.data.scores));
+  };
+  teacherFinalizeResultAssessment = async (req: Request, res: Response) => {
+    const id = uuidParamSchema.safeParse(req.params.assessmentId);
+    if (!id.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'A valid assessment ID is required.' } }); return; }
+    const context = await this.repository.teacherAssessmentContext(this.school(req), id.data);
+    if (!context || !await this.teacherAccess(req, res, context.class_id, context.academic_year_id, context.class_subject_id)) return;
+    await this.mutation(res, this.repository.finalizeResultAssessment(this.school(req), id.data));
+  };
   createTimetableEntry = async (req: Request, res: Response) => {
     const body = timetableEntrySchema.safeParse(req.body);
     if (!body.success) { res.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Timetable entry details are invalid.", issues: body.error.issues.map(({ path, code }) => ({ path: path.map(String), code })) } }); return; }
@@ -1188,4 +1300,34 @@ export class PortalController {
       throw error;
     }
   };
+  initializeStudentPayment = async (req: Request, res: Response) => {
+    const body = onlinePaymentSchema.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Enter an invoice and a positive payment amount.' } }); return; }
+    const contacts = req.auth?.email ? null : await this.repository.studentContacts(this.school(req), this.student(req));
+    const email = req.auth?.email ?? (typeof contacts?.parentEmail === 'string' ? contacts.parentEmail : null);
+    if (!email) { res.status(422).json({ error: { code: 'PAYMENT_EMAIL_REQUIRED', message: 'Add a valid email address to your student account before paying online.' } }); return; }
+    try { res.status(201).json({ data: await this.payments.initialize({ school: this.school(req), student: this.student(req), invoice: body.data.invoiceId, amount: body.data.amount, email }) }); }
+    catch (error) { this.paymentError(res, error); }
+  };
+  verifyStudentPayment = async (req: Request, res: Response) => {
+    const body = paymentReferenceSchema.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Enter a valid payment reference.' } }); return; }
+    try { res.json({ data: await this.payments.verify(body.data.reference, this.school(req), this.student(req)) }); }
+    catch (error) { this.paymentError(res, error); }
+  };
+  private paymentError(response: Response, error: unknown) {
+    const code = error instanceof Error ? error.message : '';
+    const mapped: Record<string, [number, string]> = {
+      PAYMENTS_NOT_CONFIGURED: [503, 'Online payments are not configured.'],
+      PAYMENT_NOT_FOUND: [404, 'Payment reference not found for this student.'],
+      INVOICE_NOT_PAYABLE: [409, 'This invoice is not eligible for payment.'],
+      PAYMENT_EXCEEDS_BALANCE: [422, 'Payment amount exceeds the current invoice balance.'],
+      PAYMENT_AMOUNT_INVALID: [422, 'Enter a valid payment amount.'],
+      PAYSTACK_REQUEST_FAILED: [502, 'Paystack could not process the request. Try again later.'],
+      PAYSTACK_RESPONSE_INVALID: [502, 'Paystack returned an invalid checkout response.'],
+      PAYSTACK_TRANSACTION_MISMATCH: [409, 'The transaction details do not match this payment. Contact your school.'],
+    };
+    const [status, message] = mapped[code] ?? [500, 'Unable to process this payment.'];
+    response.status(status).json({ error: { code: mapped[code] ? code : 'PAYMENT_ERROR', message } });
+  }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adminSettingsSchema, assessmentScoresSchema, attendanceMarksSchema, attendanceSessionContextSchema, classSubjectAssignmentSchema, createAcademicYearSchema, createAssessmentSchema, createClassSchema, createSubjectSchema, createStaffSchema, createTermSchema, createExamSchema, staffAssignmentSchema, studentSettingsSchema, timetableEntrySchema, updateAcademicYearSchema, updateStaffSchema, updateSubjectSchema, feeItemSchema, invoiceGenerationSchema, manualPaymentSchema } from '../portals/schemas.js';
+import { adminSettingsSchema, assessmentScoresSchema, attendanceMarksSchema, attendanceSessionContextSchema, classSubjectAssignmentSchema, createAcademicYearSchema, createAssessmentSchema, createClassSchema, createSubjectSchema, createStaffSchema, createTermSchema, createExamSchema, createStudentSchema, staffAssignmentSchema, studentSettingsSchema, timetableEntrySchema, updateAcademicYearSchema, updateStaffSchema, updateSubjectSchema, feeItemSchema, invoiceGenerationSchema, manualPaymentSchema } from '../portals/schemas.js';
 
 test('attendance sessions and marks accept only existing attendance statuses and valid context', () => {
   const context = { classId:'11111111-1111-4111-8111-111111111111',academicYearId:'22222222-2222-4222-8222-222222222222',termId:'33333333-3333-4333-8333-333333333333',heldOn:'2026-10-12' };
@@ -84,6 +84,18 @@ test('teacher assignment permits class-wide or assigned class-subject scope and 
 test('student settings do not allow class or student identity changes', () => {
   assert.equal(studentSettingsSchema.safeParse({fullName:'Student One',parentEmail:null,parentPhone:null}).success,true);
   assert.equal(studentSettingsSchema.safeParse({fullName:'Student One',parentEmail:null,parentPhone:null,studentId:'other',classId:'other'}).success,false);
+});
+
+test('student admission requires a valid guardian email for the activation message and never accepts an admin password', () => {
+  const value = {
+    admissionNumber:'ADM-1',firstName:'Ada',lastName:'Student',gender:null,dateOfBirth:'2015-04-03',
+    guardian:{fullName:'Parent Student',relationship:'Parent',email:'parent@example.test',phone:null},
+    enrollment:{classId:'11111111-1111-4111-8111-111111111111',academicYearId:'22222222-2222-4222-8222-222222222222',enrolledOn:'2026-08-15'},
+  };
+  assert.equal(createStudentSchema.safeParse(value).success,true);
+  assert.equal(createStudentSchema.safeParse({...value,guardian:{...value.guardian,email:null}}).success,false);
+  assert.equal(createStudentSchema.safeParse({...value,guardian:{...value.guardian,email:'invalid'}}).success,false);
+  assert.equal(createStudentSchema.safeParse({...value,initialPassword:'AdminEnteredPassword123'}).success,false);
 });
 
 test('exam builder requires four options and a valid correct option index', () => {

@@ -60,6 +60,7 @@ export interface StudentPayment {
   status: 'pending' | 'confirmed' | 'failed' | 'refunded'
   date: string
   description: string
+  provider_reference: string | null
 }
 
 export interface StudentFees {
@@ -275,6 +276,14 @@ export async function loadStudentViewData(view: StudentView, studentId: string, 
 
 export function getStudentReportCard(): Promise<StudentReportCard> {
   return apiRequest('/portal/student/report-card')
+}
+
+export async function initializeStudentPayment(invoiceId: string, amount: string): Promise<{ authorizationUrl: string; reference: string }> {
+  return apiRequest('/portal/student/fees/payments', { method: 'POST', body: JSON.stringify({ invoiceId, amount }) })
+}
+
+export async function verifyStudentPayment(reference: string): Promise<{ status: string; reference: string }> {
+  return apiRequest('/portal/student/fees/payments/verify', { method: 'POST', body: JSON.stringify({ reference }) })
 }
 
 export function listStudentExams(studentId: string, force = false): Promise<StudentExam[]> {

@@ -32,6 +32,7 @@ export interface AdminRecentPayment {
   amount: Numeric
   currency: string
   method: string | null
+  provider_reference: string | null
   date: string
   status: 'pending' | 'confirmed' | 'failed' | 'refunded'
 }
@@ -59,7 +60,13 @@ export interface AdminStudent {
   invoiced: Numeric
   allocated_confirmed: Numeric
   fee_status: 'paid' | 'due' | 'part_paid' | 'not_invoiced'
+  activation: AccountActivationStatus
 }
+
+export type AccountActivationState = 'not_linked'|'pending'|'expired'|'activated'|'unavailable'
+export type ActivationEmailState = 'queued'|'provider_accepted'|'failed'|null
+export interface AccountActivationStatus { activation_status:AccountActivationState; activation_email_status:ActivationEmailState; activation_expires_at:string|null; activation_email_accepted_at:string|null }
+export type ActivationResendResult = { activationStatus:'pending'; emailStatus:'queued'|'provider_accepted'|'failed'; expiresAt:string; emailAcceptedAt:string|null }
 
 export interface AdminStudentGuardian { id: string; full_name: string | null; email: string | null; phone: string | null; relationship: string | null; is_primary: boolean }
 export interface AdminStudentEnrollment { id: string; class_id: string; class_name: string; academic_year_id: string; academic_year: string; status: 'active' | 'completed' | 'withdrawn'; enrolled_on: string; left_on: string | null }
@@ -72,6 +79,7 @@ export interface AdminStudentProfile {
   status: string
   date_of_birth: string | null
   has_portal_account: boolean
+  activation: AccountActivationStatus
   guardians: AdminStudentGuardian[]
   enrollments: AdminStudentEnrollment[]
 }
@@ -81,11 +89,11 @@ export interface AdminStudentInput {
   lastName: string
   gender: 'female' | 'male' | 'other' | null
   dateOfBirth: string
-  initialPassword: string
   guardian: { fullName: string; relationship: string; email: string | null; phone: string | null }
   enrollment: { classId: string; academicYearId: string; enrolledOn: string }
 }
-export type AdminStudentUpdate = Omit<AdminStudentInput, 'initialPassword'>
+export type AdminStudentUpdate = AdminStudentInput
+export interface AdminStudentCreated extends AdminStudentProfile { activation_email_status: 'queued'|'provider_accepted'|'failed' }
 
 export interface AdminTeacher {
   id: string
@@ -93,11 +101,14 @@ export interface AdminTeacher {
   email: string | null
   phone: string | null
   status: string
+  has_portal_account?: boolean
+  activation: AccountActivationStatus
   subjects: string[]
   classes: string[]
 }
 
 export interface AdminTeacherInput { fullName: string; email: string | null; phone: string | null }
+export interface AdminTeacherCreateResult { id: string; name: string; email: string; phone: string | null; status: string; activation_email_status: 'queued'|'provider_accepted'|'failed' }
 export interface AdminTeacherUpdate extends AdminTeacherInput { status: 'active' | 'inactive' }
 export interface AdminTeacherAssignment {
   id: string
@@ -294,8 +305,13 @@ export function getAdminStudent(studentId: string): Promise<AdminStudentProfile>
   return apiRequest(`/portal/admin/students/${encodeURIComponent(studentId)}`)
 }
 
-export async function createAdminStudent(schoolId: string, value: AdminStudentInput): Promise<AdminStudentProfile> {
-  const created = await apiRequest<AdminStudentProfile>('/portal/admin/students', { method: 'POST', body: JSON.stringify(value) })
+export async function resendStudentActivation(schoolId:string,studentId:string):Promise<ActivationResendResult> {
+  const result=await apiRequest<ActivationResendResult>(`/portal/admin/students/${encodeURIComponent(studentId)}/activation/resend`,{method:'POST',body:'{}'});
+  invalidateAdminPageData(schoolId); return result;
+}
+
+export async function createAdminStudent(schoolId: string, value: AdminStudentInput): Promise<AdminStudentCreated> {
+  const created = await apiRequest<AdminStudentCreated>('/portal/admin/students', { method: 'POST', body: JSON.stringify(value) })
   invalidateAdminPageData(schoolId)
   return created
 }
@@ -482,11 +498,27 @@ export async function removeSubjectFromClass(schoolId: string, classId: string, 
   invalidateAdminPageData(schoolId)
 }
 
-export async function createAdminTeacher(schoolId: string, value: AdminTeacherInput): Promise<Pick<AdminTeacher, 'id' | 'name' | 'email' | 'phone' | 'status'>> {
-  const teacher = await apiRequest<Pick<AdminTeacher, 'id' | 'name' | 'email' | 'phone' | 'status'>>('/portal/admin/teachers', { method: 'POST', body: JSON.stringify(value) })
+export async function createAdminTeacher(schoolId: string, value: AdminTeacherInput): Promise<AdminTeacherCreateResult> {
+  const teacher = await apiRequest<AdminTeacherCreateResult>('/portal/admin/teachers', { method: 'POST', body: JSON.stringify(value) })
   invalidateAdminPageData(schoolId, 'Teachers')
   return teacher
 }
+export async function resendTeacherActivation(schoolId:string,staffId:string):Promise<ActivationResendResult> {
+  const result=await apiRequest<ActivationResendResult>(`/portal/admin/teachers/${encodeURIComponent(staffId)}/activation/resend`,{method:'POST',body:'{}'});
+  invalidateAdminPageData(schoolId); return result;
+}
+
+export interface TeacherAssignmentSelf { id: string; class_id: string; class_name: string; academic_year_id: string; academic_year: string; class_subject_id: string | null; subject_name: string | null; term_id: string | null; term_name: string | null }
+export interface TeacherRosterStudent { id: string; admission_number: string; name: string; status: string }
+export async function loadTeacherAssignments(): Promise<TeacherAssignmentSelf[]> { return apiRequest('/portal/admin/teacher/assignments') }
+export async function loadTeacherStudents(classId: string, academicYearId: string, classSubjectId: string | null): Promise<TeacherRosterStudent[]> {
+  const query = new URLSearchParams({ classId, academicYearId, classSubjectId: classSubjectId ?? 'null' })
+  return apiRequest(`/portal/admin/teacher/students?${query}`)
+}
+export async function loadTeacherTimetable(): Promise<{ id: string; class_id: string; class: string; academic_year_id: string; academic_year: string; term_id: string | null; term: string | null; weekday: number; starts_at: string; ends_at: string; label: string; subject: string | null }[]> { return apiRequest('/portal/admin/teacher/timetable') }
+export async function getTeacherAttendanceSession(value: { classId: string; academicYearId: string; termId: string; heldOn: string }): Promise<AdminAttendanceSession> { return apiRequest(`/portal/admin/teacher/attendance/session?${new URLSearchParams(value)}`) }
+export async function openTeacherAttendanceSession(value: { classId: string; academicYearId: string; termId: string; heldOn: string }): Promise<AdminAttendanceSession> { return apiRequest('/portal/admin/teacher/attendance/sessions', { method: 'POST', body: JSON.stringify(value) }) }
+export async function saveTeacherAttendanceRecords(sessionId: string, records: { studentId: string; status: AttendanceMark }[]): Promise<{ sessionId: string; status: string; updated: number }> { return apiRequest(`/portal/admin/teacher/attendance/sessions/${encodeURIComponent(sessionId)}/records`, { method: 'PUT', body: JSON.stringify({ records }) }) }
 
 export async function getAdminTeacher(staffId: string): Promise<AdminTeacher> {
   return apiRequest(`/portal/admin/teachers/${encodeURIComponent(staffId)}`)

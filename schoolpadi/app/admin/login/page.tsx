@@ -80,6 +80,7 @@ export default function AdminLoginPage() {
             <div className="space-y-2">
               <Label htmlFor="email">Email or School Code</Label>
               <Input id="email" type="text" autoComplete="username" required value={identifier} onChange={(event) => setIdentifier(event.target.value)} placeholder="admin@yourschool.ng" />
+              <p className="text-xs text-muted-foreground">Teachers sign in with the email address used for their account activation.</p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="password">Password</Label>

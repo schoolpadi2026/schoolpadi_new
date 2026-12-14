@@ -3,6 +3,7 @@ import test from 'node:test';
 
 process.env.NODE_ENV = 'test';
 process.env.ACCESS_TOKEN_SECRET = 'registration-test-secret-at-least-thirty-two-characters';
+process.env.FRONTEND_BASE_URL = 'http://localhost:3000';
 process.env.RESEND_API_KEY = 're_test_mock_only';
 process.env.RESEND_FROM_EMAIL = 'onboarding@resend.dev';
 
@@ -115,7 +116,7 @@ test('registration Sequelize models match the migration table and column types',
   assert.equal(attributes.encrypted_payload!.allowNull, true);
 });
 
-test('outbox delivery failure retains encrypted credentials and schedules a retry without logging them', async () => {
+test('outbox provider rejection logs safe diagnostics, retains encrypted credentials, and schedules a retry', async () => {
   const database = sequelize as unknown as {
     query: (sql: string, options?: { bind?: Record<string, unknown>; transaction?: unknown }) => Promise<unknown>;
     transaction: (work: (transaction: unknown) => Promise<unknown>) => Promise<unknown>;
@@ -128,7 +129,7 @@ test('outbox delivery failure retains encrypted credentials and schedules a retr
   database.query = async (sql, options) => {
     writes.push({ sql, bind: options?.bind });
     if (/UPDATE registration_email_outbox\s+SET status='sending'/i.test(sql)) return [{ id: 'outbox-test' }];
-    if (/SELECT o\.id,o\.recipient/i.test(sql)) return [{ id: 'outbox-test', recipient: 'admin@example.test', encrypted_payload: encrypted, user_id: 'user-test', must_change_password: true, temporary_password_expires_at: new Date(Date.now() + 60_000) }];
+    if (/SELECT o\.id,o\.email_type,o\.recipient/i.test(sql)) return [{ id: 'outbox-test', email_type: 'school_registration', recipient: 'admin@example.test', encrypted_payload: encrypted, user_id: 'user-test', must_change_password: true, temporary_password_expires_at: new Date(Date.now() + 60_000) }];
     if (/SELECT attempts FROM registration_email_outbox/i.test(sql)) return [{ attempts: 0 }];
     return [];
   };
@@ -136,14 +137,21 @@ test('outbox delivery failure retains encrypted credentials and schedules a retr
   const logged: unknown[][] = [];
   console.error = (...values: unknown[]) => { logged.push(values); };
   try {
-    const service = new SchoolRegistrationService({ send: async () => { throw Object.assign(new Error('safe provider failure'), { providerCode: 'RATE_LIMITED' }); } });
+    const service = new SchoolRegistrationService({ send: async () => { throw Object.assign(new Error('Registration email delivery failed.'), {
+      providerStatus: 403, providerCode: 'validation_error', providerMessage: 'Testing sender denied for [email redacted]',
+    }); } });
     assert.equal(await service.deliverOne('outbox-test'), false);
     const retry = writes.find(({ sql }) => /SET status='pending',attempts=/i.test(sql));
     assert.ok(retry);
     assert.equal(retry.bind?.attempts, 1);
-    assert.equal(retry.bind?.error, 'RATE_LIMITED');
+    assert.equal(retry.bind?.error, 'validation_error');
     assert.ok(!JSON.stringify(writes).includes('SecretTemporaryPass123'));
-    assert.deepEqual(logged, []);
+    const loggedText = JSON.stringify(logged);
+    assert.match(loggedText, /Resend rejected an email delivery request/);
+    assert.match(loggedText, /403/);
+    assert.match(loggedText, /validation_error/);
+    assert.match(loggedText, /\[email redacted\]/);
+    assert.doesNotMatch(loggedText, /admin@example\.test|SecretTemporaryPass123|outbox-test/);
   } finally {
     console.error = originalError;
     database.query = originalQuery;
@@ -164,17 +172,54 @@ test('successful outbox delivery clears encrypted temporary credentials', async 
   database.query = async (sql, options) => {
     updates.push({ sql, bind: options?.bind });
     if (/UPDATE registration_email_outbox\s+SET status='sending'/i.test(sql)) return [{ id: 'outbox-test' }];
-    if (/SELECT o\.id,o\.recipient/i.test(sql)) return [{ id: 'outbox-test', recipient: 'admin@example.test', encrypted_payload: encrypted, user_id: 'user-test', must_change_password: true, temporary_password_expires_at: new Date(Date.now() + 60_000) }];
+    if (/SELECT o\.id,o\.email_type,o\.recipient/i.test(sql)) return [{ id: 'outbox-test', email_type: 'school_registration', recipient: 'admin@example.test', encrypted_payload: encrypted, user_id: 'user-test', must_change_password: true, temporary_password_expires_at: new Date(Date.now() + 60_000) }];
     return [];
   };
   try {
     let deliveredPassword = '';
-    const service = new SchoolRegistrationService({ send: async ({ payload }) => { deliveredPassword = payload.temporaryPassword; } });
+    const service = new SchoolRegistrationService({ send: async ({ payload }) => { if (!('kind' in payload)) deliveredPassword = payload.temporaryPassword; } });
     assert.equal(await service.deliverOne('outbox-test'), true);
     assert.equal(deliveredPassword, 'SecretTemporaryPass123');
     const sent = updates.find(({ sql }) => /SET status='sent',encrypted_payload=NULL/i.test(sql));
     assert.ok(sent, 'sent transition clears encrypted_payload');
     assert.ok(!JSON.stringify(sent.bind).includes('SecretTemporaryPass123'));
+  } finally {
+    database.query = originalQuery;
+    database.transaction = originalTransaction;
+  }
+});
+
+test('expired activation outbox entries are failed without calling Resend or retrying an unusable link', async () => {
+  const database = sequelize as unknown as {
+    query: (sql: string, options?: { bind?: Record<string, unknown>; transaction?: unknown }) => Promise<unknown>;
+    transaction: (work: (transaction: unknown) => Promise<unknown>) => Promise<unknown>;
+  };
+  const originalQuery = database.query;
+  const originalTransaction = database.transaction;
+  const encrypted = encryptRegistrationPayload({
+    kind: 'student_activation' as const,
+    studentName: 'Ada Student', admissionNumber: 'ADM-A1',
+    activationUrl: 'https://school.test/student/activate#token=expired-raw-token',
+  });
+  const writes: Array<{ sql: string; bind?: Record<string, unknown> }> = [];
+  database.transaction = async (work) => work({});
+  database.query = async (sql, options) => {
+    writes.push({ sql, bind: options?.bind });
+    if (/UPDATE registration_email_outbox\s+SET status='sending'/i.test(sql)) return [{ id: 'expired-outbox' }];
+    if (/SELECT o\.id,o\.email_type,o\.recipient/i.test(sql)) return [{ id: 'expired-outbox', email_type: 'student_activation', recipient: 'parent@example.test', encrypted_payload: encrypted, user_id: 'user-test', must_change_password: false, temporary_password_expires_at: null }];
+    if (/FROM student_activation_tokens t/i.test(sql)) return [];
+    return [];
+  };
+  try {
+    let sends = 0;
+    const service = new SchoolRegistrationService({ send: async () => { sends++; } });
+    assert.equal(await service.deliverOne('expired-outbox'), false);
+    assert.equal(sends, 0);
+    const failed = writes.find(({ sql }) => /SET status='failed',encrypted_payload=NULL/i.test(sql));
+    assert.ok(failed);
+    assert.equal(failed.bind?.id, 'expired-outbox');
+    assert.ok(writes.some(({ sql }) => /ACTIVATION_LINK_NO_LONGER_USABLE/.test(sql)));
+    assert.ok(!JSON.stringify(writes).includes('expired-raw-token'));
   } finally {
     database.query = originalQuery;
     database.transaction = originalTransaction;
@@ -205,15 +250,29 @@ test('Resend registration mailer sends one idempotent request and escapes untrus
   }
 });
 
-test('Resend provider failures do not leak provider response details through the mailer error', async () => {
+test('Resend provider failures retain sanitized diagnostic fields without exposing response data in the error message', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('{"name":"rate_limit","message":"sensitive detail"}', { status: 429 });
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    name: 'rate_limit',
+    message: 'Recipient parent@example.test cannot use https://school.test/activate#token=private-link-token with key re_secret_1234567890',
+  }), { status: 429 });
   try {
     const mailer = new ResendRegistrationMailer();
     await assert.rejects(() => mailer.send({
       idempotencyKey: 'school-registration/outbox-id', to: 'admin@example.test', from: 'onboarding@resend.dev',
       payload: { schoolName: 'School', schoolCode: 'SP-ABC', administratorEmail: 'admin@example.test', temporaryPassword: 'LongRandomPass9' },
-    }), (error: unknown) => error instanceof Error && error.message === 'Registration email delivery failed.' && !error.message.includes('sensitive detail'));
+    }), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, 'Registration email delivery failed.');
+      const details = error as Error & { providerStatus: number; providerCode: string; providerMessage: string };
+      assert.equal(details.providerStatus, 429);
+      assert.equal(details.providerCode, 'rate_limit');
+      assert.match(details.providerMessage, /\[email redacted\]/);
+      assert.match(details.providerMessage, /\[url redacted\]/);
+      assert.match(details.providerMessage, /\[secret redacted\]/);
+      assert.doesNotMatch(details.providerMessage, /parent@example\.test|private-link-token|re_secret/);
+      return true;
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }

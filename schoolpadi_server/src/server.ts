@@ -6,5 +6,9 @@ import { startRegistrationEmailWorker } from "./registration/email-worker.js";
 app.listen(env.PORT, () => {
   startCbtDeadlineScheduler();
   startRegistrationEmailWorker();
+  console.log('Registration email worker configured.', {
+    enabled: Boolean(env.RESEND_API_KEY && env.RESEND_FROM_EMAIL),
+    from: env.RESEND_FROM_EMAIL ?? null,
+  });
   console.log(`SchoolPadi API listening on port ${env.PORT}`);
 });
